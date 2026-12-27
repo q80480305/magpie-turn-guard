@@ -1143,10 +1143,39 @@ function compactResponsesBody(body, opts, ctx, useTokens) {
   return nextBody
 }
 
-function guardCallResponsesBody(body, opts, ctx) {
+function callSession(body, firstModelIdx, totalTurns, opts) {
+  const fallbackKey = deriveResponsesCacheBase(body, firstModelIdx)
+  const seedKey = buildCallSeedKey(body.prompt_cache_key, body.client_metadata, fallbackKey)
+  const { bucketLabel, bucketStartMs } = buildCallGuardBucket(totalTurns, opts, Date.now(), seedKey)
+  const rotatedUuid = buildRotatedSessionUuid(seedKey, bucketLabel, bucketStartMs)
+  const sid = rotatedUuid.slice(0, 8) + ".." + rotatedUuid.slice(-6)
+  return { seedKey, bucketLabel, bucketStartMs, rotatedUuid, sid }
+}
+
+export function probeTarget(body, ctx) {
+  if (!body || !ctx || !ctx.options || ctx.options.pirtenProbeEnabled !== true) return
+  if (ctx.origin && !["local", "magpie-key"].includes(ctx.origin)) return
+  if (ctx.protocol !== "responses" || !Array.isArray(body.input) || body.previous_response_id) return
+  if (String(ctx.path || "").includes("/compact") || (!ctx.session && !body.prompt_cache_key)) return
+  const id = String(ctx.model || body.model || "").split("/")[0]
+  if (id !== "pirten" && id !== "2pirten") return
+  const opts = resolveOptions(ctx.options)
+  const route = { provider: { id } }
+  if (!opts.logCompactions || !opts.callGuardEnabled || !matchesProvider(route, opts) || resolvePolicy(route, opts) !== "call") return
+  const { firstModelIdx, turns } = segmentResponsesInput(body.input)
+  const { sid } = callSession(body, firstModelIdx, turns.length, opts)
+  const threshold = clampInt(ctx.options.pirtenProbeThreshold, 90, 0, 98) || opts.callRotateTurns
+  return { id, sid, threshold, visible: turns.length }
+}
+
+function guardCallResponsesBody(body, opts, ctx, probe) {
   const input = Array.isArray(body.input) ? body.input : []
   const { firstModelIdx, turns } = segmentResponsesInput(input)
   const totalTurns = turns.length
+  const { seedKey, bucketLabel, bucketStartMs, rotatedUuid, sid } = callSession(body, firstModelIdx, totalTurns, opts)
+  const probed = probe && probe.id === ctx.provider.id && probe.sid === sid &&
+    (probe.id === "pirten" || probe.id === "2pirten") && opts.logCompactions && ctx.options && ctx.options.pirtenProbeEnabled === true
+  const earlyCut = probed ? clampInt(probe.cut, 0, 0, Math.max(0, totalTurns - 15)) : 0
   const userPrompts = countGenuineUserPrompts(input)
   const isSubagent = isIndependentSubagentSession(body.client_metadata)
   let protectedItems = new Set()
@@ -1154,7 +1183,7 @@ function guardCallResponsesBody(body, opts, ctx) {
     ? selectRetainedInstructions(input, firstModelIdx, input.length)
     : new Map()
   let cutTurns = 0
-  if (opts.callFoldEnabled && firstModelIdx >= 0 && totalTurns >= 2) {
+  if ((opts.callFoldEnabled || earlyCut) && firstModelIdx >= 0 && totalTurns >= 2) {
     const baseProtected = new Set()
     let latestUser = -1
     for (let index = firstModelIdx; index < input.length; index++) {
@@ -1163,8 +1192,9 @@ function guardCallResponsesBody(body, opts, ctx) {
     }
     for (const index of retainedInstructions.keys()) baseProtected.add(index)
     if (latestUser >= 0) baseProtected.add(latestUser)
-    const turnCut = computeAlignedCallTurnCut(totalTurns, opts)
-    cutTurns = callTokenBudgetCut(body, turns, baseProtected, turnCut, opts)
+    const turnCut = opts.callFoldEnabled ? computeAlignedCallTurnCut(totalTurns, opts) : 0
+    cutTurns = Math.max(earlyCut, turnCut)
+    if (opts.callFoldEnabled) cutTurns = callTokenBudgetCut(body, turns, baseProtected, cutTurns, opts)
     if (cutTurns > 0) {
       const rawCutIdx = turns[cutTurns - 1].afterToolsEnd + 1
       protectedItems = new Set(retainedInstructions.keys())
@@ -1190,14 +1220,10 @@ function guardCallResponsesBody(body, opts, ctx) {
       if (keptUsers.length === 0 && lastFoldedUser >= 0 && latestUser < rawCutIdx) {
         protectedItems.add(lastFoldedUser)
       }
-      cutTurns = callTokenBudgetCut(body, turns, protectedItems, cutTurns, opts)
+      if (opts.callFoldEnabled) cutTurns = callTokenBudgetCut(body, turns, protectedItems, cutTurns, opts)
     }
   }
 
-  const fallbackKey = deriveResponsesCacheBase(body, firstModelIdx)
-  const seedKey = buildCallSeedKey(body.prompt_cache_key, body.client_metadata, fallbackKey)
-  const { bucketLabel, bucketStartMs } = buildCallGuardBucket(totalTurns, opts, Date.now(), seedKey)
-  const rotatedUuid = buildRotatedSessionUuid(seedKey, bucketLabel, bucketStartMs)
   const rotatedCtxWinUuid = buildRotatedSessionUuid(`${seedKey}|ctx`, bucketLabel, bucketStartMs)
 
   let nextBody
@@ -1206,6 +1232,10 @@ function guardCallResponsesBody(body, opts, ctx) {
     nextBody.prompt_cache_key = rotatedUuid
   } else {
     nextBody = { ...body, prompt_cache_key: rotatedUuid }
+  }
+  if (probed && probe.calls >= 98 && (!nextBody.instructions || typeof nextBody.instructions === "string")) {
+    const notice = "本机记录当前会话已接近供应商累计调用上限。请在本次回复中总结成果、未完成事项和新会话接手所需信息，避免继续调用工具。"
+    nextBody.instructions = [nextBody.instructions, notice].filter(Boolean).join("\n\n")
   }
   nextBody.client_metadata = rewriteCallClientMetadata(nextBody, rotatedUuid, rotatedCtxWinUuid, bucketLabel, bucketStartMs, true)
   const pirtenGuidance = buildPirtenQualificationGuidance(totalTurns, userPrompts, isSubagent)
@@ -1521,7 +1551,24 @@ function compactAnthropicBody(body, opts, ctx) {
   return { ...body, messages: merged }
 }
 
+// The async gateway hook reads logs. Only request middleware can reject locally.
+export function onRequest(body, ctx) {
+  if (!body || !body._pirtenProbe || body._pirtenProbe.calls < 99) return
+  const { _pirtenProbe: probe, ...clean } = body
+  const target = probeTarget(clean, ctx)
+  if (target && target.id === probe.id && target.sid === probe.sid && typeof ctx.reject === "function") {
+    ctx.reject(409, "百轮守护已记录此会话至少 99 次请求，本次未发送。请使用交接信息新开会话。")
+  }
+  return clean
+}
+
 export function onProvider(body, ctx) {
+  if (!body || !("_pirtenProbe" in Object(body))) return applyGuard(body, ctx)
+  const { _pirtenProbe: probe, ...clean } = body
+  return applyGuard(clean, ctx, probe) || clean
+}
+
+function applyGuard(body, ctx, probe) {
   if (!body || typeof body !== "object") return undefined
   if (ctx && typeof ctx.path === "string" && /\/compact\/?$/.test(ctx.path)) return undefined
   const opts = resolveOptions(ctx ? ctx.options : undefined)
@@ -1536,7 +1583,7 @@ export function onProvider(body, ctx) {
   if (policy === "call") {
     opts.mode = "checkpoint"
     if (protocol === "responses" || Array.isArray(body.input)) {
-      return guardCallResponsesBody(body, opts, ctx)
+      return guardCallResponsesBody(body, opts, ctx, probe)
     }
     if (protocol === "chat" || Array.isArray(body.messages)) {
       return guardCallChatBody(body, opts, ctx)
