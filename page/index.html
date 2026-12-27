@@ -152,6 +152,25 @@
           <input type="checkbox" id="pirten-quality-assist-toggle" checked>
           <span>启用 Pirten 会话合格轻提醒（仅对 pirten 生效）</span>
         </label>
+        <label class="check-item">
+          <input type="checkbox" id="pirten-probe-toggle">
+          <span>探测 Pirten 累计请求次数，接近上限时提前压缩并提示交接</span>
+        </label>
+      </div>
+      <div id="pirten-probe-settings" hidden>
+        <div class="field">
+          <label for="pirten-probe-threshold">提前压缩阈值（0 跟随轮数设置）</label>
+          <div class="input-row">
+            <input type="number" id="pirten-probe-threshold" min="0" max="98" step="1" value="90">
+            <span class="unit">次</span>
+          </div>
+          <p class="hint">独立于常规折叠。已记录 98 次时提示交接，99 次起在本地拦截后续请求。压缩不会重置计数。</p>
+        </div>
+        <div class="field">
+          <label for="pirten-probe-dir">Magpie 日志目录（必填）</label>
+          <input type="text" id="pirten-probe-dir" placeholder="包含 app.log 的本机目录绝对路径">
+          <p class="hint">需开启日志。仅估算直连 pirten、2pirten 的完整 Responses 请求。日志不可读时跳过探测。</p>
+        </div>
       </div>
       <p class="hint call-qual-hint">
         Pirten 管理员确认允许使用子代理，但每个独立会话各自需要至少 2 轮真实用户互动和 15 轮助手/工具回复；子代理应分工负责不同完整模块，避免重复任务或短小零碎调用。轻提醒只按当前请求中可见的文本用户消息与助手回复段估算，不能确认服务端计分或代替用户互动，也不会要求凑轮数。Pirten 仅支持 Responses 纯文本；不要向它发送图片。若收到 429，可能是并发已满或单轮输出预占过大；当客户端上限极高时可按管理员建议尝试 8192/16384，插件不会擅自降低上限。

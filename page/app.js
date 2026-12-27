@@ -15,6 +15,9 @@ const DEFAULTS = {
   callRotateMinutes: 0,
   callRotateTurns: 75,
   pirtenQualityAssistEnabled: true,
+  pirtenProbeEnabled: false,
+  pirtenProbeThreshold: 90,
+  pirtenProbeLogDirectory: "",
   callFoldEnabled: true,
   callFoldMaxTurns: 80,
   callFoldKeepTurns: 20,
@@ -425,6 +428,10 @@ function fillForm(raw) {
   document.getElementById("call-rotate-minutes").value = o.callRotateMinutes
   document.getElementById("call-rotate-turns").value = o.callRotateTurns
   document.getElementById("pirten-quality-assist-toggle").checked = o.pirtenQualityAssistEnabled !== false
+  document.getElementById("pirten-probe-toggle").checked = o.pirtenProbeEnabled === true
+  document.getElementById("pirten-probe-settings").hidden = o.pirtenProbeEnabled !== true
+  document.getElementById("pirten-probe-threshold").value = o.pirtenProbeThreshold
+  document.getElementById("pirten-probe-dir").value = o.pirtenProbeLogDirectory
   document.getElementById("call-fold-toggle").checked = o.callFoldEnabled !== false
   document.getElementById("rotate-cache-key").checked = o.rotateCacheKey !== false
   document.getElementById("log-compactions").checked = o.logCompactions !== false
@@ -477,6 +484,7 @@ function collectForm() {
   const callRotateTurns = Number.isFinite(parsedCallTurns)
     ? Math.max(15, Math.min(85, parsedCallTurns))
     : DEFAULTS.callRotateTurns
+  const probeThreshold = document.getElementById("pirten-probe-threshold").valueAsNumber
   const providers = parseList(document.getElementById("providers-input").value)
   const rawHosts = parseList(document.getElementById("hosts-input").value)
   const hostPatterns = []
@@ -501,6 +509,9 @@ function collectForm() {
     callRotateMinutes,
     callRotateTurns,
     pirtenQualityAssistEnabled: document.getElementById("pirten-quality-assist-toggle").checked,
+    pirtenProbeEnabled: document.getElementById("pirten-probe-toggle").checked,
+    pirtenProbeThreshold: Number.isFinite(probeThreshold) ? Math.max(0, Math.min(98, Math.trunc(probeThreshold))) : DEFAULTS.pirtenProbeThreshold,
+    pirtenProbeLogDirectory: document.getElementById("pirten-probe-dir").value.trim(),
     callFoldEnabled: document.getElementById("call-fold-toggle").checked,
     callFoldMaxTurns: currentCallFoldMaxTurns,
     callFoldKeepTurns: currentCallFoldKeepTurns,
@@ -729,7 +740,13 @@ async function init() {
   document.getElementById("pirten-quality-assist-toggle").addEventListener("change", () => {
     scheduleSave({ immediate: true })
   })
+  document.getElementById("pirten-probe-toggle").addEventListener("change", event => {
+    document.getElementById("pirten-probe-settings").hidden = !event.target.checked
+    scheduleSave({ immediate: true })
+  })
   const fields = [
+    "pirten-probe-dir",
+    "pirten-probe-threshold",
     "token-budget",
     "token-step",
     "max-turns",
@@ -761,6 +778,7 @@ async function init() {
           "handoff-keep": next.handoffKeepTurns,
           "call-rotate-minutes": next.callRotateMinutes,
           "call-rotate-turns": next.callRotateTurns,
+          "pirten-probe-threshold": next.pirtenProbeThreshold,
         }[id]
         syncModeUI()
       }
