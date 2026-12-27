@@ -1099,6 +1099,69 @@ function buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedIt
   return { ...body, input: prefix.concat([digestItem], keptTail) }
 }
 
+function historyEnabled(options, id) {
+  return options && options.callFoldEnabled === false && typeof id === "string" &&
+    Array.isArray(options.pirtenHistoryProviders) && options.pirtenHistoryProviders.includes(id)
+}
+
+export function historyPlanForRoute(body, options, id) {
+  return planHistory(body, { options, provider: { id } })
+}
+
+// The async hook runs before rotation. Keep the original turn offset in the summary.
+const HISTORY_MARK = "[Magpie archived turns: "
+function archivedTurns(input) {
+  for (const item of input) {
+    if (isResponsesModelItem(item)) break
+    if (!item || item.role !== "user" || !Array.isArray(item.content)) continue
+    const text = item.content[0] && item.content[0].text
+    if (typeof text !== "string" || !text.startsWith(HISTORY_MARK)) continue
+    const count = Number(text.slice(HISTORY_MARK.length).split("]")[0])
+    if (Number.isSafeInteger(count) && count > 0 && count % 60 === 0) return count
+  }
+  return 0
+}
+
+function planHistory(body, ctx) {
+  const id = ctx.provider && ctx.provider.id
+  if (!historyEnabled(ctx.options, id) || body.previous_response_id || !Array.isArray(body.input) || body.input.length < 91) return
+  const opts = resolveOptions(ctx.options)
+  if (!opts.callGuardEnabled || !matchesProvider(ctx, opts) || resolvePolicy(ctx, opts) !== "call") return
+  const input = body.input
+  const { firstModelIdx, turns } = segmentResponsesInput(input)
+  if (turns.length <= 90 || input.some(messageHasImagePart)) return
+  const cut = Math.ceil((turns.length - 90) / 60) * 60
+  const end = turns[cut - 1].afterToolsEnd + 1
+  const keep = new Set()
+  const records = []
+  // The prefix stays intact, but its initial goal gives the summary context.
+  for (let i = 0; i < firstModelIdx; i++) {
+    if (input[i] && input[i].role === "user") {
+      const goal = extractPartsText(input[i].content, 1400)
+      if (goal) records.push(["user", "context", goal])
+    }
+  }
+  let lastUser = -1
+  for (let i = input.length - 1; i >= firstModelIdx; i--) {
+    if (input[i] && input[i].role === "user") { lastUser = i; break }
+  }
+  for (let i = firstModelIdx; i < end; i++) {
+    const item = input[i]
+    if (!item) continue
+    if (i === lastUser || item.role === "developer" || item.role === "system" || item.type === "compaction") keep.add(i)
+    if (item.type === "reasoning" || item.type === "compaction" || item.role === "developer" || item.role === "system") continue
+    const text = extractPartsText(item.content || item.output || item.arguments || item.input, 1400)
+    if (text || item.name) records.push([item.role || item.type, item.name, text])
+  }
+  const count = archivedTurns(input) + cut
+  return { cut, records, apply(summary) {
+    const out = buildFoldedResponsesBody(body, input, firstModelIdx, turns, keep, cut, 'cap-' + cut, opts, new Map())
+    const part = out.input[firstModelIdx].content[0]
+    part.text = HISTORY_MARK + count + "]\n" + (summary || part.text)
+    return out
+  } }
+}
+
 function compactResponsesBody(body, opts, ctx, useTokens) {
   if (!body || !Array.isArray(body.input) || body.input.length === 0) return undefined
   const input = body.input
@@ -1144,9 +1207,13 @@ function compactResponsesBody(body, opts, ctx, useTokens) {
 }
 
 function guardCallResponsesBody(body, opts, ctx) {
+  const enabled = historyEnabled(ctx.options, ctx.provider.id)
+  const plan = enabled && planHistory(body, ctx)
+  // The async hook may have timed out or been skipped. Summarize locally then.
+  if (plan) body = plan.apply()
   const input = Array.isArray(body.input) ? body.input : []
   const { firstModelIdx, turns } = segmentResponsesInput(input)
-  const totalTurns = turns.length
+  const totalTurns = turns.length + (enabled ? archivedTurns(input) : 0)
   const userPrompts = countGenuineUserPrompts(input)
   const isSubagent = isIndependentSubagentSession(body.client_metadata)
   let protectedItems = new Set()

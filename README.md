@@ -79,6 +79,26 @@ magpie provider set pirten \
 
 完成后，即使已经撞上 100 次上限的旧会话直接重试也会立即恢复；若日后停用插件，`${threadId}` 会自动回落到客户端原始会话 ID，或执行 `./ctl.sh clear-headers pirten` 一键移除上述模板头。
 
+### 可选的 Pirten 长历史摘要（Responses）
+
+切换会话 ID 后，请求仍可能携带 100 轮历史。需要单独限制历史长度时，可以在现有插件选项中合并以下字段。默认关闭，保留原来的轮换步长。启用前确认所选供应商已在按调用轮换分组中。常规折叠开关由整个调用分组共享，关闭它也会影响未启用摘要的同组供应商。
+
+~~~json
+{
+  "callFoldEnabled": false,
+  "pirtenHistoryProviders": ["pirten"],
+  "pirtenHistoryModel": "group/summary",
+  "pirtenHistoryPort": 3425,
+  "gatewayTimeoutMs": 30000
+}
+~~~
+
+请按实际设置填写本机 Magpie 端口和已配置的压缩模型路由。仅在信任该路由时启用。摘要会把早期用户消息、回复和工具记录的文本摘录交给该模型，可能包含敏感数据并产生费用。摘要提示词见 [pirten-summary.md](pirten-summary.md)。请求只发往本机回环地址，不跟随跳转，不转发原请求的认证信息。移除模型或端口时仅用本地摘要。清空 pirtenHistoryProviders 可关闭此功能。
+
+- 超过 90 轮时按 60 轮为单位归档旧历史，留下最近 31 至 90 轮。例如第 91 轮保留 31 轮，第 151 轮保留 31 轮并更新摘要。轮换仍使用压缩前的轮数。摘要有损，不修改客户端记录。
+- 异步模型摘要只处理本机直接指定供应商的完整 Responses 请求。相同片段复用进程内缓存，最多 96 项，最长 6 小时。模型超时、钩子跳过或分组路由到目标供应商时，由发送前的中间件生成本地摘要。含图片的消息、增量请求及原生压缩端点跳过该功能。
+- 测试可运行 node --test pirten-history.test.js，无需调用供应商。
+
 ## 安装方式
 
 ### 方式一：从 GitHub 仓库直接安装（跨平台通用：macOS / Windows / Linux）

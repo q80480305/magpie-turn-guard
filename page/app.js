@@ -380,8 +380,13 @@ function renderProviderChips() {
   renderCallSyncCommand(choices, active)
 }
 
+let historyOptions = {}
 function fillForm(raw) {
   const src = raw && typeof raw === "object" ? raw : {}
+  historyOptions = {}
+  for (const key of ["pirtenHistoryProviders", "pirtenHistoryModel", "pirtenHistoryPort", "gatewayTimeoutMs"]) {
+    if (Object.prototype.hasOwnProperty.call(src, key)) historyOptions[key] = src[key]
+  }
   const isPreviousCallDefaults =
     Number(src.callPolicyVersion) === 2 &&
     parseInt(String(src.callRotateMinutes ?? ""), 10) === 0 &&
@@ -485,6 +490,7 @@ function collectForm() {
     if (normalized && !hostPatterns.includes(normalized)) hostPatterns.push(normalized)
   })
   return {
+    ...historyOptions,
     enabled,
     turnGuardEnabled: document.getElementById("turn-guard-toggle").checked,
     callGuardEnabled: document.getElementById("call-guard-toggle").checked,
