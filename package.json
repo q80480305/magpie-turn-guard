@@ -4,6 +4,8 @@
   "description": "Magpie gateway middleware with per-provider protection by turn count, estimated token usage, or session call-cap rotation.",
   "type": "module",
   "files": [
+    "pirten.hooks.mjs",
+    "pirten-summary.md",
     "turn-guard.middleware.js",
     "page/index.html",
     "page/style.css",
@@ -30,6 +32,7 @@
   },
   "homepage": "https://github.com/q80480305/xingchi-turn-guard#readme",
   "magpie": {
+    "hooks": "./pirten.hooks.mjs",
     "middleware": "./turn-guard.middleware.js",
     "icon": "page/icon.svg",
     "page": {
