@@ -14,7 +14,7 @@
       <div class="hero-main">
         <div class="title-row">
           <h1>百轮守护</h1>
-          <span class="version-badge">v1.5.4</span>
+          <span class="version-badge">v1.5.5</span>
           <span id="status-pill" class="pill pill-on">已启用</span>
           <span id="autosave-badge" class="autosave-badge" aria-live="polite">更改自动保存</span>
         </div>
@@ -163,14 +163,12 @@
       </div>
       <div class="pirten-guide">
         <div class="field">
-          <label for="pirten-project">Codex 项目根目录（每行一个绝对路径）</label>
-          <textarea id="pirten-project" rows="3" placeholder="C:\work\project-a&#10;/path/to/project-b" spellcheck="false"></textarea>
           <label class="check-item"><input type="checkbox" id="pirten-auto">启用 Pirten 交接监听</label>
+          <p class="hint" id="pirten-auto-status" aria-live="polite"></p>
           <label class="check-item"><input type="checkbox" id="pirten-desktop">交接时打开 Codex 桌面新对话（macOS）</label>
           <label class="check-item"><input type="checkbox" id="pirten-desktop-auto">全自动：直接执行并打开同一会话，无需点发送</label>
           <p class="hint">仅开启桌面新对话时预填草稿。全自动由 CLI 连续续接，到限或遇到 HTTP 429 限流时自动退避并复用原续接会话重试，无需再次点击发送；桌面能否实时同步或停止取决于客户端，请勿重复发送。关闭桌面选项则仅后台执行。</p>
-          <p class="hint">仅添加可信项目。首次启用会在缺少规则时追加项目 AGENTS.md，并核对本机 Codex 交接记录。后台 CLI 使用工作区写权限。关闭监听后可编辑目录。</p>
-          <p class="hint" id="pirten-auto-status" aria-live="polite"></p>
+          <p class="hint">后台 CLI 使用工作区写权限。缺少交接规则时，插件会通过 Bash 补充项目 AGENTS.md。</p>
         </div>
         <div class="pirten-guide-title">合规声明与官方交接说明</div>
         <p class="hint">

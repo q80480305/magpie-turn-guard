@@ -1,4 +1,3 @@
-import { realpathSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join, parse } from 'node:path'
@@ -6,31 +5,44 @@ import { fileURLToPath } from 'node:url'
 import { createInterface } from 'node:readline'
 import { publish } from './snapshot.js'
 
-const watchers = new Map()
+const discovery = Symbol('project discovery')
+const workers = new Map()
 const restartDelays = [2000, 5000, 15000, 30000, 60000]
 let lastResult = 0
 let resultTime = 0
 let heartbeat
-let lastLine = 0
 
-function listenerStatus(result, entry) {
-  if (entry) lastLine = entry.index
+function listenerStatus(result) {
   if (result) {
     lastResult = result
     resultTime = Date.now()
   }
-  const ready = Array.from(watchers.values()).filter(entry => entry.ready).length
+  let total = 0
+  let ready = 0
+  let interrupted = 0
   let latest
-  for (const watcher of watchers.values()) {
+  for (const [key, watcher] of workers) {
+    interrupted = Math.max(interrupted, watcher.interrupted || 0)
+    if (key === discovery) continue
+    total++
+    if (watcher.ready) ready++
     if (watcher.metrics && (!latest || watcher.metrics.recorded > latest.recorded)) latest = watcher.metrics
   }
-  publish('listener', { ...latest, ready, total: watchers.size, result: lastResult, resultTime, lastLine, heartbeat: Date.now() })
+  // Restarting is a live worker state. Retiring a project must clear it without losing the last result.
+  const recovering = interrupted > 0 && interrupted >= resultTime && lastResult !== 5
+  publish('listener', { ...latest, ready, total, discovery: workers.get(discovery)?.status || 0,
+    result: recovering ? 8 : lastResult, resultTime: recovering ? interrupted : resultTime, heartbeat: Date.now() })
+}
+
+function markReady(entry) {
+  entry.ready = true
+  entry.interrupted = 0
 }
 
 function watcherMessage(entry, line) {
   if (/^PIRTEN_COUNT \d+ \d+ \d+ \d+$/.test(line)) {
     const [, recorded, counted, inputTokens, outstanding] = line.split(' ').map(Number)
-    entry.metrics = { recorded, counted, inputTokens, outstanding, projectLine: entry.index }
+    entry.metrics = { recorded, counted, inputTokens, outstanding }
     listenerStatus()
     return
   }
@@ -42,60 +54,81 @@ function watcherMessage(entry, line) {
       : code === 16 ? '上次 Pirten 续接有工具未返回，请核对原会话'
       : 'Pirten 已达调用上限，请在会话健康面板核对原因'
     console.log(entry.label, notice)
-    listenerStatus(code, entry)
+    listenerStatus(code)
     return
   }
   console.log(entry.label, line)
   if (line.includes('已开始监听')) {
-    entry.ready = true
-    entry.since = entry.runSince
-    if (lastLine === entry.index && lastResult === 8) {
-      lastResult = resultTime = lastLine = 0
-    }
-  }
-  if (line.includes('续跑结束')) listenerStatus(1, entry)
-  else if (line.includes('已请求打开 Codex')) listenerStatus(2, entry)
-  else if (line.includes('启动失败')) listenerStatus(3, entry)
-  else if (line.includes('待核对')) listenerStatus(4, entry)
-  else if (line.includes('交接记录损坏')) listenerStatus(5, entry)
-  else if (line.includes('正在创建新的') || line.includes('正在重试续接')) listenerStatus(6, entry)
-  else if (line.includes('未匹配到有效')) listenerStatus(7, entry)
-  else if (line.includes('已开始监听')) listenerStatus()
+    markReady(entry)
+    listenerStatus()
+  } else if (line.includes('续跑结束')) listenerStatus(1)
+  else if (line.includes('已请求打开 Codex')) listenerStatus(2)
+  else if (line.includes('启动失败')) listenerStatus(3)
+  else if (line.includes('待核对')) listenerStatus(4)
+  else if (line.includes('交接记录损坏')) listenerStatus(5)
+  else if (line.includes('正在创建新的') || line.includes('正在重试续接')) listenerStatus(6)
+  else if (line.includes('未匹配到有效')) listenerStatus(7)
 }
 
-function selectedProjects(options) {
+function stopWorker(key) {
+  const entry = workers.get(key)
+  workers.delete(key)
+  clearTimeout(entry.restart)
+  entry.child?.stdin.end()
+}
+
+function discoveryMessage(entry, line) {
+  // This private stream carries paths. Never forward it to logs or snapshots.
+  let data
+  try {
+    data = JSON.parse(line)
+  } catch {
+    return
+  }
+  if (![1, 2, 3].includes(data?.status) || !Array.isArray(data.projects)) return
   const selected = new Map()
-  if (options?.pirtenAutoEnabled !== true || options.enabled === false || options.mode === 'paused' ||
-      options.pirtenGuardEnabled === false || !options.providers?.some(id => ['pirten', '*'].includes(id.trim().toLowerCase()))) return selected
-  const paths = typeof options.pirtenAutoProject === 'string' ? options.pirtenAutoProject.split(/\r?\n/) : []
-  paths.forEach((line, index) => {
-    const path = line.trim()
-    if (!path) return
-    const label = '[magpie-turn-guard] 项目行 ' + (index + 1)
-    try {
-      const project = isAbsolute(path) && realpathSync(path)
-      if (!project || project === parse(project).root) throw new Error('invalid path')
-      if (!selected.has(project)) selected.set(project, label)
-    } catch {
-      console.error(label, '目录无效，请填写可访问的绝对路径')
+  for (const pair of data.projects) {
+    if (!Array.isArray(pair)) continue
+    const [path, since] = pair
+    if (typeof path === 'string' && isAbsolute(path) && path !== parse(path).root && Number.isSafeInteger(since)) {
+      selected.set(path, Math.max(entry.since, since))
     }
-  })
-  return selected
+  }
+  markReady(entry)
+  entry.status = data.status
+  for (const key of workers.keys()) {
+    if (key !== discovery && !selected.has(key)) stopWorker(key)
+  }
+  for (const [project, since] of selected) {
+    if (!workers.has(project)) addWorker(project, entry.desktop, since)
+  }
+  listenerStatus()
+}
+
+function addWorker(project, desktop, since) {
+  const label = project === discovery ? '[magpie-turn-guard] 项目识别' : '[magpie-turn-guard] Pirten'
+  const entry = { label, desktop, since, ready: false, failures: 0 }
+  workers.set(project, entry)
+  startWatcher(project, entry)
 }
 
 function startWatcher(project, entry) {
   const extra = process.platform === 'win32' ? [] : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', join(homedir(), '.local/bin'),
     '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS', '/Applications/Codex.app/Contents/Resources']
   const script = fileURLToPath(new URL('./pirten-auto.py', import.meta.url))
-  const args = ['-I', '-u', script, '--managed', '--watch-since-ms', String(entry.since)]
-  if (entry.desktop) args.push(entry.desktop)
+  const args = ['-I', '-u', script, '--watch-since-ms', String(entry.since)]
+  if (project === discovery) args.push('--discover')
+  else {
+    args.push('--managed')
+    if (entry.desktop) args.push(entry.desktop)
+    args.push(project)
+  }
   // Windows 安装的 Python 通常是 python.exe，而不是 python3。
-  const python = process.platform === 'win32' ? 'python' : 'python3'
+  const python = process.env.MAGPIE_PIRTEN_PYTHON || (process.platform === 'win32' ? 'python' : 'python3')
   const started = Date.now()
-  entry.runSince = started
   let child
   try {
-    child = spawn(python, [...args, project], {
+    child = spawn(python, args, {
       cwd: homedir(), env: { ...process.env, PATH: [process.env.PATH, ...extra].filter(Boolean).join(delimiter) },
       stdio: ['pipe', 'pipe', 'ignore'],
     })
@@ -106,14 +139,16 @@ function startWatcher(project, entry) {
   entry.child = child
   child.stdout.setEncoding('utf8')
   createInterface({ input: child.stdout }).on('line', line => {
-    if (watchers.get(project) === entry) watcherMessage(entry, line)
+    if (workers.get(project) !== entry || entry.child !== child) return
+    if (project === discovery) discoveryMessage(entry, line)
+    else watcherMessage(entry, line)
   })
   child.once('error', () => console.error(entry.label, '启动失败，请检查 Python 3 和 Codex CLI'))
   child.once('close', () => {
-    if (watchers.get(project) !== entry) return
-    if (entry.ready) {
-      // Keep the previous process start so a restart can find handoffs written during its outage.
-      if (Date.now() - started >= 60000) entry.failures = 0
+    if (workers.get(project) !== entry) return
+    if (entry.ready && Date.now() - started >= 60000) {
+      entry.failures = 0
+      if (project !== discovery) entry.since = started
     }
     restartWatcher(project, entry)
   })
@@ -122,36 +157,28 @@ function startWatcher(project, entry) {
 function restartWatcher(project, entry) {
   entry.child = null
   entry.ready = false
+  entry.status = 0
   const delay = restartDelays[Math.min(entry.failures++, restartDelays.length - 1)]
-  listenerStatus(lastResult === 5 && lastLine === entry.index ? 5 : 8, entry)
+  entry.interrupted = Date.now()
+  listenerStatus()
   console.error(entry.label, '自动续跑监听退出，' + delay / 1000 + ' 秒后自动重启')
   entry.restart = setTimeout(() => {
-    if (watchers.get(project) === entry) startWatcher(project, entry)
+    if (workers.get(project) === entry) startWatcher(project, entry)
   }, delay)
   entry.restart.unref()
 }
 
 export default async function turnGuard(input, options = {}) {
-  const selected = selectedProjects(options)
+  const enabled = options?.pirtenAutoEnabled === true && options.enabled !== false && options.mode !== 'paused' &&
+    options.pirtenGuardEnabled !== false && Array.isArray(options.providers) &&
+    options.providers.some(id => typeof id === 'string' && ['pirten', '*'].includes(id.trim().toLowerCase()))
   const desktop = options?.pirtenDesktop !== true ? null : options.pirtenDesktopAuto === true ? '--show-thread' : '--desktop'
-  for (const [project, entry] of watchers) {
-    if (selected.has(project) && entry.desktop === desktop) {
-      entry.label = selected.get(project)
-      entry.index = Number(entry.label.split(" ").pop())
-    } else {
-      watchers.delete(project)
-      clearTimeout(entry.restart)
-      entry.child?.stdin.end()
-    }
-  }
-  for (const [project, label] of selected) {
-    if (watchers.has(project)) continue
-    const entry = { label, desktop, ready: false, index: Number(label.split(" ").pop()), since: Date.now(), failures: 0 }
-    watchers.set(project, entry)
-    startWatcher(project, entry)
-  }
+  if (enabled && workers.get(discovery)?.desktop === desktop) return {}
+  for (const key of workers.keys()) stopWorker(key)
   clearInterval(heartbeat)
-  if (selected.size) {
+  lastResult = resultTime = 0
+  if (enabled) {
+    addWorker(discovery, desktop, Date.now())
     heartbeat = setInterval(listenerStatus, 30000)
     heartbeat.unref()
   }

@@ -7,7 +7,6 @@ const DEFAULTS = {
   pirtenAutoEnabled: false,
   pirtenDesktop: false,
   pirtenDesktopAuto: false,
-  pirtenAutoProject: "",
   tokenProviders: ["openminds"],
   mode: "checkpoint",
   maxTurns: 85,
@@ -298,25 +297,19 @@ function renderProviderChips() {
   }
 }
 
-function isProjectPath(path) {
-  if (path.startsWith("/") && !path.startsWith("//")) return path.length > 1
-  const windowsPath = path.replaceAll("\\", "/")
-  if (/^[a-z]:\//i.test(windowsPath)) return /[^/]/.test(windowsPath.slice(3))
-  return /^\/\/[^/?.][^/]*\/[^/]+\/[^/]/.test(windowsPath)
+function listenerAvailable() {
+  const providers = parseList(document.getElementById("providers-input").value)
+  return document.getElementById("enabled-toggle").checked && document.getElementById("pirten-guard-toggle").checked &&
+    providers.some(id => ["pirten", "*"].includes(id.toLowerCase()))
 }
 
 function syncAutoUI() {
-  const field = document.getElementById("pirten-project")
   const toggle = document.getElementById("pirten-auto")
-  const selected = parseList(document.getElementById("providers-input").value).some(id => ["pirten", "*"].includes(id.toLowerCase()))
-  const active = selected && document.getElementById("pirten-guard-toggle").checked && document.getElementById("enabled-toggle").checked
-  const paths = new Set(field.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean))
-  const valid = paths.size > 0 && Array.from(paths).every(isProjectPath)
-  toggle.disabled = !toggle.checked && (!valid || !active)
-  field.disabled = toggle.checked
-  document.getElementById("pirten-auto-status").textContent = !active ? "请开启总开关和 Pirten 保护并选中 pirten。"
-    : !valid ? "请每行填写一个项目绝对路径，支持 Windows 盘符、UNC 路径及 macOS、Linux 路径。"
-    : toggle.checked ? `已配置 ${paths.size} 个目录，实际启动结果见 magpie log。` : "需要 Python 3.9+ 和 Codex CLI。"
+  const active = listenerAvailable()
+  toggle.disabled = !toggle.checked && !active
+  document.getElementById("pirten-auto-status").textContent = active
+    ? "自动识别 Codex 已信任、使用 Pirten 的 Git 项目。需要 Python 3.9+ 和 Codex CLI。"
+    : "请开启总开关和 Pirten 保护并选中 pirten。"
 }
 
 function fillForm(raw) {
@@ -338,7 +331,6 @@ function fillForm(raw) {
     : src.callGuardEnabled !== false
   document.getElementById("pirten-guard-toggle").checked = pirtenGuardEnabled
   document.getElementById("pirten-aliases").value = Array.isArray(o.pirtenAliases) ? o.pirtenAliases.join(", ") : ""
-  document.getElementById("pirten-project").value = o.pirtenAutoProject || ""
   document.getElementById("pirten-auto").checked = o.pirtenAutoEnabled === true
   document.getElementById("pirten-desktop").checked = o.pirtenDesktop === true
   const desktopAuto = document.getElementById("pirten-desktop-auto")
@@ -391,7 +383,6 @@ function collectForm() {
     pirtenAutoEnabled: document.getElementById("pirten-auto").checked,
     pirtenDesktop: document.getElementById("pirten-desktop").checked,
     pirtenDesktopAuto: document.getElementById("pirten-desktop-auto").checked,
-    pirtenAutoProject: document.getElementById("pirten-project").value.trim(),
     mode,
     maxTurns,
     keepRecentTurns,
@@ -623,7 +614,7 @@ function renderHealth() {
   const level = Math.max(healthLevel(turns, tokens, calls), localLevel)
   field("local").hidden = !local
   if (local) {
-    field("local").textContent = "项目第 " + read("projectLine") + " 行 · Codex 累计 " + read("counted") +
+    field("local").textContent = "最近会话 · Codex 累计 " + read("counted") +
       " 次用量事件 · 待返回工具 " + read("outstanding") + " 个 · " + new Date(read("recorded")).toLocaleTimeString()
   }
   const available = observed > 0 && turns >= 0 && tokens >= 0
@@ -638,8 +629,12 @@ function renderHealth() {
   const advice = ["正常 · 网关计数从宿主启动时开始，Codex 计数来自本地会话记录。", "提前提醒 · 请整理目标、进度和验证结果。",
     "建议交接 · 请写好 HANDOFF.md，核对待返回工具后再续接。", "接近上限 · 请尽快保存进度，核对已有会话后交接。"]
   field("advice").textContent = available || local ? advice[level] : "显示最近一次显式 Pirten Responses 请求。暂无数据时可查看 Magpie 日志。"
-  field("listener").textContent = !listenerEnabled() ? "监听未启用" : !fresh ? "等待监听心跳" :
-    "监听就绪 " + read("ready") + " / " + read("total")
+  field("listener").textContent = !listenerEnabled() ? "监听未启用" : !fresh ? "等待监听心跳"
+    : read("discovery") === 2 ? "无法读取 Codex 项目信任配置，正在重试"
+    : read("discovery") === 3 ? "Python 缺少 TOML 支持，请检查 Python 环境"
+    : read("discovery") === 0 ? "正在识别 Codex 项目"
+    : read("total") === 0 ? "等待受信任项目的 Pirten 会话"
+    : "监听就绪 " + read("ready") + " / " + read("total")
   const results = ["暂无交接记录", "续跑完成", "已打开草稿，请核对", "启动失败，检查 CLI 权限", "结果待核对，请检查已有会话",
     "记录损坏或无法读取", "正在启动或续跑", "未匹配完成事件", "监听中断，正在自动重启",
     "已到限，正在应急续接", "已到限，工具尚未返回，请核对执行结果", "已到限，任务范围需人工确认",
@@ -647,13 +642,12 @@ function renderHealth() {
     "触发 429 限流，正在退避自动重试", "持续 429 限流超限，已停止自动重试，请稍后核对",
     "上次续接有工具未返回，请核对原会话"]
   field("resume").dataset.review = String([4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].includes(read("result")))
-  field("result").textContent = (read("lastLine") > 0 ? "项目第 " + read("lastLine") + " 行 · " : "") + (results[read("result")] || results[0]) +
+  field("result").textContent = (results[read("result")] || results[0]) +
     (read("resultTime") > 0 ? " · " + new Date(read("resultTime")).toLocaleTimeString() : "")
 }
 
 function listenerEnabled() {
-  return document.getElementById("pirten-auto").checked && document.getElementById("enabled-toggle").checked &&
-    document.getElementById("pirten-guard-toggle").checked
+  return document.getElementById("pirten-auto").checked && listenerAvailable()
 }
 
 function refreshHealth() {
@@ -754,7 +748,6 @@ async function init() {
     "keep-recent",
     "handoff-keep",
     "providers-input",
-    "pirten-project",
     "pirten-aliases",
     "hosts-input",
   ]

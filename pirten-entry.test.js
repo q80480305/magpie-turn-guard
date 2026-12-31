@@ -9,30 +9,28 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { runInNewContext } from 'node:vm'
 
-function settings() {
+test('settings offer automatic listening without showing or storing project paths', () => {
+  const html = readFileSync(new URL('./page/index.html', import.meta.url), 'utf8')
+  assert.doesNotMatch(html, /pirten-project|项目根目录（每行|每行一个绝对路径/)
+  const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+  assert.equal('pirtenAutoProject' in manifest.magpie.options, false)
   const fields = {
-    'pirten-project': {}, 'pirten-auto': { checked: false }, 'pirten-auto-status': {},
+    'pirten-auto': { checked: false }, 'pirten-auto-status': {},
     'providers-input': { value: 'pirten' }, 'enabled-toggle': { checked: true },
     'pirten-guard-toggle': { checked: true },
   }
   const document = { getElementById: id => fields[id] }
   const source = readFileSync(new URL('./page/app.js', import.meta.url), 'utf8')
   const sync = runInNewContext(source.replace(/\ninit\(\)\s*$/, '\nsyncAutoUI'), { document })
-  return path => {
-    fields['pirten-project'].value = path
-    sync()
-    return !fields['pirten-auto'].disabled
-  }
-}
-
-test('settings allow absolute project paths and reject roots and relative entries', () => {
-  const enabled = settings()
-  for (const path of ['C:\\开发 项目\\demo', 'D:/work/demo', '\\\\server\\share\\demo', '/tmp/demo', 'C:/a\r\nD:/b']) {
-    assert.equal(enabled(path), true, path)
-  }
-  for (const path of ['', '/', 'C:\\', 'D:/', 'C:demo', '\\\\server\\share', 'a/b', '/a\nrelative']) {
-    assert.equal(enabled(path), false, path)
-  }
+  sync()
+  assert.equal(fields['pirten-auto'].disabled, false)
+  assert.match(fields['pirten-auto-status'].textContent, /自动识别/)
+  fields['providers-input'].value = 'other'
+  sync()
+  assert.equal(fields['pirten-auto'].disabled, true)
+  fields['pirten-auto'].checked = true
+  sync()
+  assert.equal(fields['pirten-auto'].disabled, false, 'a paused watcher can still be switched off')
 })
 
 async function waitUntil(condition, message, logs) {
@@ -43,7 +41,7 @@ async function waitUntil(condition, message, logs) {
   assert.fail([message, ...logs].join('\n'))
 }
 
-test('plugin starts one managed watcher, resumes once and stops on disable', t => exerciseWatcher(t, false))
+test('an idle plugin discovers a new Codex project and catches an immediate handoff exactly once', t => exerciseWatcher(t, false))
 
 test('an unexpected watcher exit recovers the handoff written during the outage once', t => exerciseWatcher(t, true))
 
@@ -58,7 +56,16 @@ async function exerciseWatcher(t, interrupt) {
   const sessions = join(root, 'sessions', '2026', '01', '01')
   mkdirSync(join(project, '.git'), { recursive: true })
   mkdirSync(sessions, { recursive: true })
-  assert.ok(settings()(project))
+  const config = join(root, 'config.toml')
+  const trust = '[projects.' + JSON.stringify(project) + ']\ntrust_level = "trusted"\n'
+  const meta = { type: 'session_meta', payload: { cwd: project, source: 'cli', model_provider: 'pirten' } }
+  const context = { type: 'turn_context', payload: { cwd: project, model: 'model', turn_id: 'one' } }
+  const rollout = join(sessions, 'rollout-test.jsonl')
+  const writeRecords = records => writeFileSync(rollout, records.map(r => JSON.stringify(r)).join('\n') + '\n')
+  if (interrupt) {
+    writeFileSync(config, trust)
+    writeRecords([meta, context])
+  }
   const win = process.platform === 'win32'
   const script = win ? '@echo off\r\necho ran>>"%CODEX_HOME%\\calls"\r\necho {"type":"turn.completed"}\r\n'
     : '#!/bin/sh\necho ran >> "$CODEX_HOME/calls"\necho \'{"type":"turn.completed"}\'\n'
@@ -77,45 +84,56 @@ async function exerciseWatcher(t, interrupt) {
   })
   t.mock.method(console, 'log', (...args) => logs.push(args.join(' ')))
   t.mock.method(console, 'error', (...args) => logs.push(args.join(' ')))
-  const options = { pirtenAutoEnabled: true, providers: ['pirten'], pirtenAutoProject: [project, project].join('\n') }
+  const options = { pirtenAutoEnabled: true, providers: ['pirten'] }
+  const status = () => readFileSync(join(root, 'page', 'listener.css'), 'utf8')
   try {
+    await turnGuard({}, { ...options, providers: ['other'] })
+    assert.equal(children.length, 0)
     await turnGuard({}, options)
-    await turnGuard({}, options)
-    await waitUntil(() => logs.join('').includes('已开始监听'), 'watcher failed to start', logs)
-    if (!logs.join('').includes('未找到 bash')) {
-      assert.match(readFileSync(join(project, 'AGENTS.md'), 'utf8'), /magpie-turn-guard:pirten-handoff:start/)
-    }
+    await turnGuard({}, { ...options, pirtenAutoProject: root })
+    await waitUntil(() => status().includes('--guard-discovery:1;'), 'discovery failed to start', logs)
     if (interrupt) {
-      children[0].stdin.end()
-      await exits[0]
-      const css = readFileSync(join(root, 'page', 'listener.css'), 'utf8')
-      assert.match(css, /--guard-ready:0;/)
-      assert.match(css, /--guard-total:1;/)
-      assert.match(css, /--guard-result:8;/)
+      await waitUntil(() => logs.join('').includes('已开始监听'), 'watcher failed to start', logs)
+      children[1].stdin.end()
+      await exits[1]
+      assert.match(status(), /--guard-ready:0;/)
+      assert.match(status(), /--guard-total:1;/)
+      assert.match(status(), /--guard-result:8;/)
+    } else {
+      assert.match(status(), /--guard-total:0;/)
+      assert.equal(children.length, 1)
+      writeFileSync(config, trust)
     }
     const started = new Date(Date.now() - 1000).toISOString()
     writeFileSync(join(project, 'HANDOFF.md'), '目标 已完成 验证 下一步 约束')
-    const records = [
-      { type: 'session_meta', payload: { cwd: project, source: 'cli', model_provider: 'pirten' } },
+    writeRecords([
+      meta,
       { type: 'event_msg', timestamp: started, payload: { type: 'task_started', turn_id: 'one' } },
-      { type: 'turn_context', payload: { cwd: project, model: 'model', turn_id: 'one' } },
+      context,
       { type: 'event_msg', timestamp: new Date(Date.now() + 1000).toISOString(), payload: {
         type: 'task_complete', turn_id: 'one', last_agent_message: '交接点 新开 HANDOFF.md 继续执行',
       } },
-    ]
-    writeFileSync(join(sessions, 'rollout-test.jsonl'), records.map(r => JSON.stringify(r)).join('\n') + '\n')
+    ])
     const calls = join(root, 'calls')
     await waitUntil(() => existsSync(calls), 'expected mock Codex invocation', logs)
     await delay(2200)
     assert.equal(readFileSync(calls, 'utf8').trim(), 'ran')
     assert.equal(logs.filter(line => line.includes('已开始监听')).length, interrupt ? 2 : 1)
     assert.equal(logs.filter(line => line.includes('监听退出')).length, interrupt ? 1 : 0)
-    const css = readFileSync(join(root, 'page', 'listener.css'), 'utf8')
-    assert.match(css, /--guard-ready:1;/)
-    assert.match(css, /--guard-result:1;/)
+    if (!logs.join('').includes('未找到 bash')) {
+      assert.match(readFileSync(join(project, 'AGENTS.md'), 'utf8'), /magpie-turn-guard:pirten-handoff:start/)
+    }
+    assert.match(status(), /--guard-ready:1;/)
+    assert.match(status(), /--guard-result:1;/)
+    assert.doesNotMatch(status() + logs.join(''), /项目 demo|项目行|lastLine|projectLine/)
     if (interrupt) {
-      children[1].stdin.end()
-      await exits[1]
+      children[2].stdin.end()
+      await exits[2]
+    } else {
+      writeFileSync(config, trust.replace('"trusted"', '"untrusted"'))
+      await waitUntil(() => status().includes('--guard-total:0;'), 'untrusted project remained active', logs)
+      assert.match(status(), /--guard-result:1;/)
+      assert.equal(readFileSync(calls, 'utf8').trim(), 'ran')
     }
   } finally {
     await turnGuard({}, {})
@@ -126,7 +144,7 @@ async function exerciseWatcher(t, interrupt) {
       else process.env[key] = value
     }
     rmSync(root, { recursive: true, force: true, maxRetries: 10 })
-    assert.deepEqual(results, interrupt ? [[0, null], [0, null]] : [[0, null]], logs.join('\n'))
+    assert.deepEqual(results, Array(interrupt ? 3 : 2).fill([0, null]), logs.join('\n'))
   }
 }
 
@@ -143,6 +161,9 @@ test('settings round-trip explicit aliases and group them with Pirten only', () 
   }
   const source = readFileSync(new URL('./page/app.js', import.meta.url), 'utf8')
   const ui = runInNewContext(source.replace(/\ninit\(\)\s*$/, '\n({ fillForm, collectForm })'), { document })
+  ui.fillForm({ providers: ['pirten'], pirtenAutoEnabled: true, pirtenAutoProject: '/legacy' })
+  assert.equal(ui.collectForm().pirtenAutoEnabled, true)
+  assert.equal('pirtenAutoProject' in ui.collectForm(), false)
   ui.fillForm({ providers: ['mirror'], pirtenAliases: ['Mirror', 'mirror', '*', 'invalid/id'] })
   assert.deepEqual(Array.from(ui.collectForm().pirtenAliases), ['mirror'])
   assert.equal(fields['pirten-count'].textContent, '已选 1 家')
@@ -190,9 +211,10 @@ test('health panel reports 429 retries, exhaustion and pending tools independent
     'turn-meter', 'token-meter', 'pirten-auto', 'enabled-toggle', 'pirten-guard-toggle']) {
     fields[id] = { dataset: {}, checked: true, closest: () => ({ dataset: {} }) }
   }
+  fields['providers-input'] = { value: 'pirten' }
   const values = {
     '--guard-heartbeat': String(Date.now()), '--guard-ready': '1', '--guard-total': '1',
-    '--guard-lastLine': '1', '--guard-resultTime': String(Date.now()), '--guard-result': '14',
+    '--guard-discovery': '1', '--guard-resultTime': String(Date.now()), '--guard-result': '14',
   }
   const document = { documentElement: {}, getElementById: id => fields[id] }
   const getComputedStyle = () => ({ getPropertyValue: key => values[key] || '' })
@@ -209,6 +231,12 @@ test('health panel reports 429 retries, exhaustion and pending tools independent
   assert.match(fields['health-result'].textContent, /上次续接有工具未返回/)
   assert.equal(fields['health-listener'].textContent, '监听就绪 1 / 1')
   assert.equal(fields['health-resume'].dataset.review, 'true')
+  values['--guard-total'] = '0'
+  render()
+  assert.match(fields['health-listener'].textContent, /等待受信任项目/)
+  values['--guard-discovery'] = '2'
+  render()
+  assert.match(fields['health-listener'].textContent, /信任配置/)
 })
 
 test('server publishes 429 retry and retrying-resume states into listener.css', async t => {
@@ -221,7 +249,11 @@ test('server publishes 429 retry and retrying-resume states into listener.css', 
   copyFileSync(new URL('snapshot.js', import.meta.url), join(dir, 'snapshot.js'))
   copyFileSync(new URL('package.json', import.meta.url), join(dir, 'package.json'))
   writeFileSync(join(dir, 'pirten-auto.py'), [
-    'import sys, time',
+    'import json, sys, time',
+    'if "--discover" in sys.argv:',
+    '    print(json.dumps({"status": 1, "projects": [[' + JSON.stringify(project) + ', 1]]}), flush=True)',
+    '    sys.stdin.read()',
+    '    sys.exit(0)',
     'print("已开始监听 Pirten 交接。", flush=True)',
     'print("PIRTEN_RESULT 14", flush=True)',
     'time.sleep(0.15)',
@@ -235,7 +267,7 @@ test('server publishes 429 retry and retrying-resume states into listener.css', 
   t.mock.method(console, 'error', (...args) => logs.push(args.join(' ')))
   const { default: isolatedGuard } = await import(pathToFileURL(join(dir, 'server.js')).href)
   try {
-    await isolatedGuard({}, { pirtenAutoEnabled: true, providers: ['pirten'], pirtenAutoProject: project })
+    await isolatedGuard({}, { pirtenAutoEnabled: true, providers: ['pirten'] })
     await waitUntil(() => logs.some(l => l.includes('持续 429 限流未恢复')), 'expected 429 status logs', logs)
     const css = readFileSync(join(dir, 'page', 'listener.css'), 'utf8')
     assert.match(css, /--guard-result:15;/)

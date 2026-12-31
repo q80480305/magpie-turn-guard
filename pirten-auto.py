@@ -88,10 +88,15 @@ def handoff_prompt(document, reply_iteration=None):
 def same_project(cwd, project):
     if not isinstance(cwd, str):
         return False
-    if sys.platform == "win32":
-        path = Path(cwd)
+    path = Path(cwd)
+    try:
         return path == project or (path.is_absolute() and path.resolve() == project)
-    return cwd == str(project)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def supported_source(meta):
+    return meta.get('source') in ('cli', 'vscode', 'exec', 'appServer') and not meta.get('forked_from_id')
 
 
 # The watcher reads new records only. Keep counters separate from gateway estimates.
@@ -257,7 +262,7 @@ class Session:
                 if record.get('type') != 'session_meta' or not same_project(meta.get('cwd'), self.project):
                     return
                 self.session_id = meta.get('id') or self.path.name
-                if meta.get('source') in ('cli', 'vscode', 'exec', 'appServer') and not meta.get('forked_from_id'):
+                if supported_source(meta):
                     self.provider = meta.get('model_provider')
                     self.source = meta.get('source')
                 self.offset = stream.tell()
@@ -445,6 +450,20 @@ def completed_session(path, project, modified):
     return session.candidate(modified)
 
 
+def session_files(root, cache, since):
+    resolved = root.resolve()
+    for path in root.glob('*/*/*/rollout-*.jsonl'):
+        try:
+            stat = path.stat()
+            if stat.st_mtime < since and path not in cache:
+                continue
+            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(resolved):
+                continue
+            yield path, (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        except (OSError, ValueError, RuntimeError):
+            cache.pop(path, None)
+
+
 def changed_sessions(root, project, cache, since):
     found = []
     # Windows may defer updating mtime while Codex holds the rollout open.
@@ -452,17 +471,11 @@ def changed_sessions(root, project, cache, since):
     for cached, (key, session) in list(cache.items()):
         if not session.active and key[2] < since * 1e9 and max(session.observed, session.finished) < since:
             del cache[cached]
-    for path in root.glob('*/*/*/rollout-*.jsonl'):
+    for path, key in session_files(root, cache, since):
         try:
-            stat = path.stat()
-            if stat.st_mtime < since and path not in cache:
-                continue
-            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
-                continue
-            key = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
             old, session = cache.get(path, (None, None))
             if old != key:
-                if not session or old[1] >= stat.st_size:
+                if not session or old[1] >= key[1]:
                     session = Session(path, project)
                 session.read()
                 cache[path] = (key, session)
@@ -471,6 +484,155 @@ def changed_sessions(root, project, cache, since):
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             cache.pop(path, None)
     return found
+
+
+def trusted_projects(home):
+    # Magpie may use Python 3.9/3.10, before tomllib joined the standard library.
+    try:
+        import tomllib
+    except ImportError:
+        try:
+            import tomli as tomllib
+        except ImportError:
+            from pip._vendor import tomli as tomllib
+    try:
+        text = (home / 'config.toml').read_text(encoding='utf-8-sig')
+        projects = tomllib.loads(text).get('projects', {})
+    except FileNotFoundError:
+        return set()
+    if not isinstance(projects, dict):
+        raise ValueError('invalid Codex projects')
+    trusted, excluded = set(), set()
+    for raw, settings in projects.items():
+        path = Path(raw)
+        if not path.is_absolute():
+            continue
+        try:
+            project = path.resolve(strict=True)
+            marker = project / '.git'
+            if project == project.parent or marker.is_symlink() or not (marker.is_dir() or marker.is_file()):
+                continue
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if isinstance(settings, dict) and settings.get('trust_level') == 'trusted':
+            trusted.add(project)
+        else:
+            excluded.add(project)
+    return trusted - excluded
+
+
+class ProjectRoute:
+    """Follow routing metadata without retaining prompts or tool output."""
+
+    def __init__(self):
+        self.offset = 0
+        self.project = None
+        self.provider = None
+        self.pirten = False
+        self.updated = 0
+
+    def read(self, path, trusted):
+        with path.open('rb') as stream:
+            if not self.offset:
+                first = stream.readline()
+                if not first.endswith(b'\n'):
+                    return
+                record = json.loads(first)
+                meta = record.get('payload') or {}
+                cwd = meta.get('cwd')
+                if (record.get('type') != 'session_meta' or not supported_source(meta)
+                        or meta.get('model_provider') not in ('magpie', 'pirten')
+                        or not isinstance(cwd, str) or not Path(cwd).is_absolute()):
+                    return
+                project = Path(cwd).resolve(strict=True)
+                if project not in trusted:
+                    return
+                self.project = project
+                self.provider = meta['model_provider']
+                self.offset = stream.tell()
+            else:
+                stream.seek(self.offset)
+            for line in stream:
+                if not line.endswith(b'\n'):
+                    break
+                self.offset += len(line)
+                if b'"turn_context"' not in line:
+                    continue
+                record = json.loads(line)
+                if record.get('type') == 'turn_context':
+                    data = record.get('payload') or {}
+                    self.pirten = route(self.provider, data.get('model')) and same_project(data.get('cwd'), self.project)
+
+
+def project_key(project):
+    return hashlib.sha256(os.fsencode(project)).hexdigest()
+
+
+def has_pending_work(home, project, now):
+    # A persisted 429 or interrupted launch can outlive the one-hour activity window.
+    state = home / 'magpie-turn-guard'
+    key = project_key(project)
+    if (state / (key + '.retry.json')).is_file():
+        return True
+    path = state / (key + '.json')
+    try:
+        if path.stat().st_mtime >= now - MAX_RETRY_WINDOW:
+            history = load_history(path)
+            return any(status in ('starting', 'retrying', 'uncertain') for status in history.values())
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def discover_projects(home, trusted, cache, now):
+    selected = set()
+    recent = {}
+    since = now - 3600
+    for path, key in session_files(home / 'sessions', cache, since):
+        old, probe = cache.get(path, (None, None))
+        if key != old:
+            if not old or old[0] != key[0] or old[1] >= key[1]:
+                probe = ProjectRoute()
+            try:
+                probe.read(path, trusted)
+            except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
+                continue
+            probe.updated = now if old else key[2] / 1e9
+        if probe.updated >= since:
+            recent[path] = (key, probe)
+            if probe.pirten and probe.project in trusted:
+                selected.add(probe.project)
+    cache.clear()
+    cache.update(recent)
+    selected.update(project for project in trusted - selected if has_pending_work(home, project, now))
+    return selected
+
+
+def discover(home, enabled_ms):
+    disconnected = watch_stdin()
+    cache = {}
+    trusted_since = {}
+    previous = None
+    while not disconnected(0):
+        try:
+            trusted = trusted_projects(home)
+            if trusted != trusted_since.keys():
+                cache.clear()
+                # Include handoffs between polls, but only after trust and activation.
+                changed_ms = (home / 'config.toml').stat().st_mtime_ns // 1_000_000 if trusted else 0
+                trusted_since = {p: trusted_since.get(p, max(enabled_ms, changed_ms)) for p in trusted}
+            selected = discover_projects(home, trusted, cache, time.time()) if trusted else set()
+            snapshot = {'status': 1, 'projects': [[str(p), trusted_since[p]] for p in sorted(selected)]}
+        except (OSError, ValueError, ImportError) as exc:
+            trusted_since.clear()
+            cache.clear()
+            snapshot = {'status': 3 if isinstance(exc, ImportError) else 2, 'projects': []}
+        if snapshot != previous:
+            # Private pipe to the plugin host, never forwarded to Magpie logs or the settings page.
+            print(json.dumps(snapshot), flush=True)
+            previous = snapshot
+        if disconnected(3):
+            return
 
 
 def running_path(state_path):
@@ -900,11 +1062,13 @@ def lock_file(stream):
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def load_history(path, lock):
+def load_history(path, lock=None):
     # Keep the original lock inode stable and import the pre-1.4.4 digest.
     if path.is_symlink():
         raise ValueError("invalid state path")
     if not path.exists():
+        if lock is None:
+            return {}
         lock.seek(0)
         digest = lock.read(65).strip()
         history = {digest: "completed"} if digest else {}
@@ -1684,13 +1848,28 @@ def recover_legacy_rate_limit_retry(state_path, retry_path, history, sessions, p
 
 
 def watch(project, home, binary, managed=False, desktop=False, show=False, watch_since_ms=None):
-    disconnected = watch_stdin() if managed else time.sleep
+    wait = watch_stdin() if managed else time.sleep
+
+    def disconnected(timeout):
+        if wait(timeout):
+            return True
+        if not managed:
+            return False
+        # Trust may change between discovery and the next CLI launch, including during a retry.
+        try:
+            return project not in trusted_projects(home)
+        except (OSError, ValueError, ImportError):
+            return True
+
+    if managed and (project == project.parent or not (project / '.git').exists()):
+        print('请选择已信任的 Git 项目根目录')
+        raise SystemExit(1)
     sessions = home / "sessions"
     if not managed and not sessions.is_dir():
         raise SystemExit("找不到本地 Codex 会话目录。")
     state = home / "magpie-turn-guard"
     state.mkdir(mode=0o700, exist_ok=True)
-    key = hashlib.sha256(os.fsencode(project)).hexdigest()
+    key = project_key(project)
     with (state / key).open("a+") as lock:
         while True:
             try:
@@ -1722,9 +1901,6 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
         if managed:
             if disconnected(0):
                 return
-            if project == project.parent or not (project / '.git').exists():
-                print('请选择已信任的 Git 项目根目录')
-                sys.exit(1)
             bash = shutil.which('bash')
             if bash:
                 env = {**os.environ, "MAGPIE_PIRTEN_PROJECT_ONLY": "1",
@@ -1774,7 +1950,8 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
                 print("PIRTEN_RESULT 14", flush=True)
                 print(f"恢复待重试的 Pirten 交接任务，将在 {wait_left} 秒后继续重试（第 {pending_retry['attempts']} 次）。",
                       flush=True)
-        while not disconnected(2):
+        # Discovery retires revoked projects. Validate trust again immediately before taking action.
+        while not wait(2):
             now = time.time()
             scan_since = min(since, now - 3600) if reported is None else now - 3600
             if recovered or 'starting' in history.values():
@@ -1894,11 +2071,16 @@ if __name__ == "__main__":
     parser.add_argument("project", nargs="?", default=".")
     parser.add_argument("--prompt-project", action="store_true")
     parser.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--discover", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--watch-since-ms", type=int, help=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--desktop", action="store_true", help="在 macOS 打开 Codex 新对话草稿，确认后发送")
     mode.add_argument("--show-thread", action="store_true", help="自动续跑并在 macOS 打开同一会话")
     args = parser.parse_args()
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    if args.discover:
+        discover(home, args.watch_since_ms or int(time.time() * 1000))
+        sys.exit(0)
     directory = input("请输入需要续跑的项目根目录：").strip() if args.prompt_project else args.project
     project = Path(directory).expanduser().resolve()
     if not directory or not project.is_dir():
@@ -1910,7 +2092,6 @@ if __name__ == "__main__":
     if not binary and not args.desktop:
         parser.error("请先安装 Codex CLI 并加入 PATH")
     try:
-        watch(project, Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"), binary, args.managed,
-              args.desktop, args.show_thread, args.watch_since_ms)
+        watch(project, home, binary, args.managed, args.desktop, args.show_thread, args.watch_since_ms)
     except KeyboardInterrupt:
         sys.exit(130)

@@ -285,6 +285,105 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.history()[self.digest], 'starting')
 
 
+class ProjectDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.config = self.home / 'config.toml'
+        self.sessions = self.home / 'sessions/2026/12/31'
+        self.sessions.mkdir(parents=True)
+        self.project = self.home / '项目 A'
+        self.other = self.home / 'other'
+        for project in (self.project, self.other):
+            (project / '.git').mkdir(parents=True)
+        self.cache = {}
+        self.now = self.sessions.stat().st_mtime
+
+    def trust(self, *projects):
+        self.config.write_text(''.join(f"[projects.'{p}']\ntrust_level = 'trusted'\n" for p in projects),
+                               encoding='utf-8')
+
+    def rollout(self, name, project, provider='magpie', model='pirten/demo', source='vscode', **extra):
+        path = self.sessions / f'rollout-{name}.jsonl'
+        meta = dict(cwd=str(project), model_provider=provider, source=source, **extra)
+        context = dict(cwd=str(project), model=model)
+        path.write_text(json.dumps(dict(type='session_meta', payload=meta)) + '\n' +
+                        json.dumps(dict(type='turn_context', payload=context)) + '\n', encoding='utf-8')
+        return path
+
+    def scan(self):
+        trusted = runner['trusted_projects'](self.home)
+        return runner['discover_projects'](self.home, trusted, self.cache, self.now)
+
+    def test_trust_is_explicit_and_scoped_to_git_roots(self):
+        self.assertEqual(self.scan(), set())
+        child = self.project / 'child'
+        child.mkdir()
+        self.trust(self.project, child, 'relative', self.home / 'missing')
+        with self.config.open('a', encoding='utf-8') as stream:
+            stream.write(f"[projects.'{self.other}']\ntrust_level = 'untrusted'\n")
+        self.assertEqual(runner['trusted_projects'](self.home), {self.project})
+        self.rollout('other', self.other)
+        self.rollout('child', child)
+        self.assertEqual(self.scan(), set())
+        self.assertFalse((self.other / 'AGENTS.md').exists())
+        self.config.write_text('[projects.unfinished', encoding='utf-8')
+        with self.assertRaises(ValueError):
+            self.scan()
+
+    def test_discovers_only_native_routes_and_deduplicates_concurrent_sessions(self):
+        self.trust(self.project, self.other)
+        self.rollout('unrelated', self.project, model='another/model')
+        self.rollout('alias', self.project, provider='mirror')
+        self.rollout('agent', self.project, source={'subagent': {}})
+        self.rollout('fork', self.other, forked_from_id='parent')
+        (self.sessions / 'rollout-damaged.jsonl').write_text('not json\n', encoding='utf-8')
+        self.assertEqual(self.scan(), set())
+        self.rollout('native', self.project, provider='pirten', model='demo', source='cli')
+        self.rollout('second', self.project, source='exec')
+        self.rollout('magpie', self.other, source='appServer')
+        self.assertEqual(self.scan(), {self.project, self.other})
+        self.trust(self.other)
+        self.assertEqual(self.scan(), {self.other})
+
+    def test_incremental_discovery_waits_for_complete_matching_context_and_retires_idle_project(self):
+        self.trust(self.project)
+        path = self.rollout('partial', self.project, model='other')
+        self.assertEqual(self.scan(), set())
+        with path.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(dict(type='turn_context', payload=dict(cwd=str(self.other), model='pirten/demo'))) + '\n')
+            stream.write(json.dumps(dict(type='turn_context', payload=dict(cwd=str(self.project), model='pirten/demo'))))
+        self.assertEqual(self.scan(), set())
+        with path.open('a', encoding='utf-8') as stream:
+            stream.write('\n')
+        self.assertEqual(self.scan(), {self.project})
+        self.now += 4000
+        self.assertEqual(self.scan(), set())
+        self.assertFalse(self.cache)
+
+    def test_pending_retry_survives_without_recent_sessions_only_while_trusted(self):
+        self.trust(self.project, self.other)
+        state = self.home / 'magpie-turn-guard'
+        state.mkdir()
+        key = runner['project_key'](self.project)
+        (state / (key + '.retry.json')).write_text('{}', encoding='utf-8')
+        other = state / (runner['project_key'](self.other) + '.json')
+        other.write_text(json.dumps({'a' * 64: 'starting'}), encoding='utf-8')
+        self.assertEqual(self.scan(), {self.project, self.other})
+        self.trust(self.other)
+        other.write_text(json.dumps({'a' * 64: 'completed'}), encoding='utf-8')
+        self.assertEqual(self.scan(), set())
+
+    def test_revocation_before_watcher_setup_prevents_rule_writes_and_launch(self):
+        self.trust(self.other)
+        with patch.dict(runner['watch'].__globals__, watch_stdin=lambda: lambda _: False), \
+                patch('subprocess.run') as setup, patch('subprocess.Popen') as launch:
+            runner['watch'](self.project, self.home, 'codex', managed=True)
+            setup.assert_not_called()
+            launch.assert_not_called()
+
+
 class LimitRecoveryTests(unittest.TestCase):
     def setUp(self):
         import time
@@ -492,6 +591,8 @@ class RateLimitRetryTests(unittest.TestCase):
         self.project = self.root / 'project'
         self.project.mkdir()
         (self.project / '.git').mkdir()
+        (self.root / 'config.toml').write_text(
+            f'[projects.{json.dumps(str(self.project), ensure_ascii=False)}]\ntrust_level = "trusted"\n', encoding='utf-8')
         self.sessions = self.root / 'sessions/2026/12/30'
         self.sessions.mkdir(parents=True)
         self.state_dir = self.root / 'magpie-turn-guard'
