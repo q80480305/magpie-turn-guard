@@ -253,6 +253,8 @@ test('server clears the previous count on a new thread and reports 429 retries',
   copyFileSync(new URL('package.json', import.meta.url), join(dir, 'package.json'))
   writeFileSync(join(dir, 'pirten-auto.py'), [
     'import json, sys, time',
+    // Match use_utf8_stdio() when Windows redirects stdout to the listener pipe.
+    'sys.stdout.reconfigure(encoding="utf-8", errors="replace")',
     'if "--discover" in sys.argv:',
     '    print(json.dumps({"status": 1, "projects": [[' + JSON.stringify(project) + ', 1]]}), flush=True)',
     '    sys.stdin.read()',
