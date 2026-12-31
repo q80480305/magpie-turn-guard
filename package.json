@@ -1,6 +1,6 @@
 {
   "name": "magpie-turn-guard",
-  "version": "1.5.5",
+  "version": "1.5.6",
   "main": "./server.js",
   "description": "Magpie gateway middleware with per-provider turn-count folding, token-budget folding, and Pirten compliant protection.",
   "type": "module",

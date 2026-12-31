@@ -452,6 +452,90 @@ class LimitRecoveryTests(unittest.TestCase):
         self.records[-1]['payload']['error']['message'] = '429 retry later'
         self.assertFalse(self.read().limited)
 
+    def insert_old_wait(self, **overrides):
+        current = self.records[1:]
+        self.records = self.records[:1]
+        self.records[0]['payload']['source'] = 'exec'
+        self.now -= 3600
+        self.add('event_msg', type='task_started', turn_id='earlier')
+        self.add('turn_context', model='pirten/demo', cwd=str(self.project), turn_id='earlier')
+        self.add('response_item', type='message', role='user', content=runner['PROMPT'])
+        self.add('response_item', type='custom_tool_call', name='exec', call_id='exec')
+        self.add('response_item', type='custom_tool_call_output', call_id='exec',
+                 output='Script running with cell ID 1:42\nWall time: 1.0 seconds')
+        wait = dict(type='function_call', name='wait', call_id='poll', status='completed',
+                    arguments=json.dumps({'cell_id': '1:42', 'yield_time_ms': 990000}))
+        wait.update(overrides)
+        self.add('response_item', **wait)
+        self.add('event_msg', type='item_completed', turn_id='earlier',
+                 item={'type': 'CommandExecution', 'status': 'completed'})
+        self.now += 3600
+        self.records.extend(current)
+
+    def test_old_cell_wait_expires_on_new_user_progress_and_accepts_late_output_once(self):
+        self.insert_old_wait()
+        end = self.records.pop()
+        self.add('event_msg', type='turn_aborted', turn_id='a')
+        self.add('event_msg', type='task_started', turn_id='b')
+        self.add('turn_context', model='pirten/demo', cwd=str(self.project), turn_id='b', effort='persistent')
+        self.add('response_item', type='message', role='user', content='继续继续')
+        self.add('event_msg', type='token_count')
+        self.add('event_msg', type='task_complete', turn_id='b', error=end['payload']['error'])
+        session = self.read()
+        self.assertEqual(session.pending, {})
+        self.assertFalse(session.unsafe)
+        self.assertEqual(session.recovery(), (9, runner['recovery_prompt'](101, ['继续验证手机页面', '继续继续'])))
+        self.add('response_item', type='function_call_output', call_id='poll', output='ignored result')
+        self.save()
+        session.read()
+        self.assertEqual(session.recovery(), self.read().recovery())
+        self.assertEqual(session.recovery()[0], 9)
+        self.records.append(self.records[-1])
+        self.assertIsNone(self.read().recovery()[1])
+
+    def test_only_an_expired_non_terminating_poll_of_a_known_cell_can_be_retired(self):
+        original = self.records
+        for change in [dict(name='exec'), dict(name='wait_agent'), dict(namespace='other'), dict(status='in_progress'),
+                       dict(arguments='{}'), dict(arguments='bad'), dict(arguments='[]'),
+                       dict(arguments='{"cell_id":"another"}'), dict(arguments='{"cell_id":[]}'),
+                       dict(arguments='{"cell_id":"1:42","terminate":true}'),
+                       dict(arguments='{"cell_id":"1:42","yield_time_ms":7200000}')]:
+            with self.subTest(change=change):
+                self.records = original
+                self.insert_old_wait(**change)
+                self.assertEqual(self.read().recovery(), (10, None))
+        self.records = original
+        self.insert_old_wait()
+        self.records.insert(7, dict(self.records[6], payload=dict(type='apply_patch_call', call_id='write')))
+        self.assertIn('write', self.read().pending)
+        self.assertIsNone(self.read().recovery()[1])
+
+    def test_wait_in_current_turn_or_without_user_progress_still_blocks(self):
+        self.insert_old_wait()
+        self.records = self.records[:8] + self.records[-101:]
+        self.records[-1]['payload']['turn_id'] = 'earlier'
+        self.assertEqual(self.read().recovery(), (10, None))
+        self.add('event_msg', type='task_started', turn_id='other')
+        self.add('turn_context', model='pirten/demo', cwd=str(self.project), turn_id='other')
+        self.add('event_msg', type='token_count')
+        self.assertIn('poll', self.read().pending)
+        self.add('response_item', type='message', role='user', content='先暂停')
+        self.add('event_msg', type='token_count')
+        self.assertIn('poll', self.read().pending)
+
+    def test_late_output_must_match_the_pending_call_and_output_type(self):
+        output = self.records.pop(5)
+        session = self.read()
+        self.assertEqual(session.recovery(), (10, None))
+        self.records.append(output)
+        self.save()
+        session.read()
+        self.assertEqual(session.recovery()[0], 9)
+        output['payload']['type'] = 'function_call_output'
+        self.assertIsNone(self.read().recovery()[1])
+        output['payload']['call_id'] = 'unrelated'
+        self.assertEqual(self.read().recovery(), (10, None))
+
     def test_recent_events_keep_an_open_rollout_visible_when_mtime_lags(self):
         root, cache = self.root / 'sessions', {}
         self.records.pop()
@@ -698,6 +782,64 @@ class RateLimitRetryTests(unittest.TestCase):
         self.assertIn('继续验证手机页面', launch.call_args.kwargs['recovery'])
         self.assertEqual(json.loads(state.read_text())[digest], 'completed')
         self.restart_watcher(self.now + 1010)[0].assert_not_called()
+
+    def simulate_late_tool(self):
+        records = [json.loads(line) for line in self.source_file.read_text(encoding='utf-8').splitlines()]
+        records.insert(-1, self.make_record(self.now - 11, 'response_item', type='custom_tool_call',
+                                            name='exec', call_id='last'))
+        self.write_jsonl(self.source_file, records, self.now - 10)
+        session = runner['Session'](self.source_file, self.project)
+        session.read()
+        return records, runner['recovery_id'](session)
+
+    def test_watcher_rechecks_late_tool_output_and_claims_once_across_restarts(self):
+        records, digest = self.simulate_late_tool()
+        state, _ = self.state_paths()
+        polls = iter([False, False, True])
+        with patch.dict(runner['watch'].__globals__, launch=Mock(),
+                        watch_stdin=lambda: lambda timeout: next(polls) if timeout else False) as scope, \
+                patch('shutil.which', return_value=None), patch('time.time', return_value=self.now), \
+                patch('builtins.print') as report:
+            runner['watch'](self.project, self.root, 'mock', managed=True, watch_since_ms=(self.now - 60) * 1000)
+            scope['launch'].assert_not_called()
+            self.assertEqual(report.call_args_list.count(call('PIRTEN_RESULT', 10, flush=True)), 1)
+        self.assertEqual(runner['load_history'](state)[digest], 'waiting_tools')
+        self.restart_watcher(self.now + 1)[0].assert_not_called()
+        records.append(self.make_record(self.now + 3, 'response_item', type='custom_tool_call_output',
+                                        call_id='last', output='do not forward'))
+        self.write_jsonl(self.source_file, records, self.now + 3)
+        launch, _ = self.restart_watcher(self.now + 12)
+        launch.assert_called_once()
+        self.assertNotIn('do not forward', launch.call_args.kwargs['recovery'])
+        self.assertEqual(runner['load_history'](state)[digest], 'completed')
+        self.restart_watcher(self.now + 20)[0].assert_not_called()
+
+    def test_never_replay_uncertain_launch_or_resume_after_takeover_or_timeout(self):
+        records, digest = self.simulate_late_tool()
+        state, _ = self.state_paths()
+        self.state_dir.mkdir()
+        records.append(self.make_record(self.now + 3, 'response_item', type='custom_tool_call_output',
+                                        call_id='last', output='ok'))
+        self.write_jsonl(self.source_file, records, self.now + 3)
+        for status in ('uncertain', 'completed', 'draft', 'failed'):
+            runner['record_status'](state, {}, digest, status)
+            self.restart_watcher(self.now + 12)[0].assert_not_called()
+        runner['record_status'](state, {}, digest, 'waiting_tools')
+        self.restart_watcher(self.now + runner['MAX_RETRY_WINDOW'] + 1)[0].assert_not_called()
+        for change in [dict(type='message', role='user', content='暂停'),
+                       dict(type='function_call', name='exec', call_id='new')]:
+            self.write_jsonl(self.source_file, records + [self.make_record(self.now + 4, 'response_item', **change)])
+            runner['record_status'](state, {}, digest, 'waiting_tools')
+            self.restart_watcher(self.now + 12)[0].assert_not_called()
+        self.write_jsonl(self.source_file, records, self.now + 3)
+        runner['record_status'](state, {}, digest, 'waiting_tools')
+        self.write_jsonl(self.child_path(), [
+            self.make_record(self.now + 5, 'session_meta', cwd=str(self.project), source='vscode',
+                             model_provider='magpie', id=self.thread_id),
+            self.make_record(self.now + 5, 'event_msg', type='task_started', turn_id='new'),
+        ], self.now + 5)
+        self.restart_watcher(self.now + 12)[0].assert_not_called()
+        self.assertEqual(runner['load_history'](state)[digest], 'uncertain')
 
     def test_restart_ignores_desktop_metadata_and_manual_takeover(self):
         for outcome in ('pending', 'manual'):

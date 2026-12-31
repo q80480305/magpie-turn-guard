@@ -226,6 +226,9 @@ test('health panel reports 429 retries, exhaustion and pending tools independent
   values['--guard-result'] = '15'
   render()
   assert.match(fields['health-result'].textContent, /持续 429 限流超限/)
+  values['--guard-result'] = '10'
+  render()
+  assert.match(fields['health-result'].textContent, /正在等待工具返回，收到结果后自动核对续接/)
   values['--guard-result'] = '16'
   render()
   assert.match(fields['health-result'].textContent, /上次续接有工具未返回/)

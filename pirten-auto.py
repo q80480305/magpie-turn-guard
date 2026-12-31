@@ -127,6 +127,29 @@ STOP_REQUEST = re.compile(r"暂停|停止|取消|先别|等我|不要继续|别�
 TOOL_PAIRS = {name + "_call": name + "_call_output" for name in
               ("function", "custom_tool", "local_shell", "computer", "shell", "apply_patch")}
 TOOL_PAIRS["tool_search_call"] = "tool_search_output"
+RUNNING_CELL = re.compile(r'Script running with cell ID ([a-zA-Z0-9_.:-]{1,128})(?:\r?\n|$)')
+
+
+def cell_wait_deadline(data, cells, started):
+    """Recognize only a bounded, read-only Codex wait on a cell yielded by this turn."""
+    args = data.get('arguments')
+    if (data.get('status') != 'completed' or data.get('namespace') not in (None, 'functions')
+            or not isinstance(args, str) or len(args) > 512):
+        return None
+    try:
+        params = json.loads(args)
+    except ValueError:
+        return None
+    if not isinstance(params, dict) or params.keys() - {'cell_id', 'yield_time_ms', 'max_tokens', 'terminate'}:
+        return None
+    cell = params.get('cell_id')
+    timeout = params.get('yield_time_ms', 10000)
+    if (not isinstance(cell, str) or cell not in cells or params.get('terminate', False) is not False
+            or type(timeout) is not int or not 0 <= timeout <= 3600000):
+        return None
+    # A subsequent wait must be backed by another running-cell notification.
+    cells.remove(cell)
+    return started + timeout / 1000
 
 
 def valid_thread_id(thread_id):
@@ -232,6 +255,9 @@ class Session:
         self.calls = self.tokens = self.level = 0
         self.turns = self.user_messages = 0
         self.pending = {}
+        self.cells = set()
+        self.wait_deadlines = {}
+        self.retired_waits = set()
         self.requests = []
         self.request_count = 0
         self.inherited = self.from_handoff = self.retried = False
@@ -290,10 +316,21 @@ class Session:
             self.limited = self.confirmed = self.rate_limited = False
             self.failed = self.stopped = self.retried = False
             self.limit_event = self.rate_limit_event = False
-            self.unsafe = self.unsafe or bool(self.pending)
+            self.cells.clear()
+            if self.pending.keys() - self.wait_deadlines.keys():
+                self.unsafe = True
             self.request_count = len(self.requests)
             return
+        # A terminal event can reach the rollout before the final tool result.
+        if (category == 'response_item' and kind in TOOL_PAIRS.values() and data.get('execution') != 'server'
+                and (self.active or self.limited)):
+            self.tool_output(data)
+            if record.get('timestamp'):
+                self.last_activity = timestamp(record)
+            return
         if not self.active:
+            if self.limited and category == 'response_item' and (kind in TOOL_PAIRS or data.get('role') == 'user'):
+                self.unsafe = True
             if category == 'event_msg' and kind == 'turn_aborted':
                 self.limited = self.confirmed = self.rate_limited = False
             return
@@ -315,21 +352,24 @@ class Session:
         elif category == 'response_item':
             if kind == 'message' and data.get('role') == 'user' and self.provider in ('pirten', 'magpie'):
                 self.user_message(data.get('content'))
-            elif data.get('execution') != 'server':
+            elif data.get('execution') != 'server' and kind in TOOL_PAIRS:
                 key = data.get('call_id')
-                if kind in TOOL_PAIRS:
-                    if not key or key in self.pending:
-                        self.unsafe = True
-                    self.pending[key] = TOOL_PAIRS[kind]
-                elif kind in TOOL_PAIRS.values():
-                    if not key or self.pending.pop(key, None) != kind:
-                        self.unsafe = True
+                if not key or key in self.pending or key in self.retired_waits:
+                    self.unsafe = True
+                    return
+                self.pending[key] = (TOOL_PAIRS[kind], data.get('name'))
+                if kind == 'function_call' and data.get('name') == 'wait':
+                    deadline = cell_wait_deadline(data, self.cells, timestamp(record))
+                    if deadline is not None:
+                        self.wait_deadlines[key] = (self.turn, deadline)
         elif category == 'event_msg':
             if kind == 'token_count' and self.model:
                 usage = (data.get('info') or {}).get('last_token_usage') or {}
                 self.calls += 1
                 self.tokens = int(usage.get('input_tokens') or 0)
                 self.observed = timestamp(record)
+                if self.wait_deadlines and len(self.requests) > self.request_count and not self.stopped:
+                    self.retire_old_waits()
             elif kind == 'turn_aborted':
                 self.active = False
                 self.limited = False
@@ -356,6 +396,32 @@ class Session:
                 self.confirmed = self.succeeded and confirms_handoff(message)
                 if self.confirmed:
                     self.reply_iteration = opening_iteration(message)
+
+    def retire_old_waits(self):
+        # Only retire the poll after a later user turn has actually progressed.
+        for key, (turn, deadline) in list(self.wait_deadlines.items()):
+            if turn != self.turn and self.observed >= deadline:
+                del self.pending[key]
+                del self.wait_deadlines[key]
+                self.retired_waits.add(key)
+
+    def tool_output(self, data):
+        key = data.get('call_id')
+        kind = data['type']
+        if key in self.retired_waits and kind == 'function_call_output':
+            self.retired_waits.remove(key)
+            return
+        expected, name = self.pending.get(key, (None, None))
+        if not key or expected != kind:
+            self.unsafe = True
+            return
+        del self.pending[key]
+        poll = self.wait_deadlines.pop(key, None)
+        output = data.get('output')
+        if (name == 'exec' and kind == 'custom_tool_call_output') or (poll and poll[0] == self.turn):
+            cell = RUNNING_CELL.match(output) if isinstance(output, str) else None
+            if cell:
+                self.cells.add(cell[1])
 
     def user_message(self, content):
         if isinstance(content, str):
@@ -578,7 +644,7 @@ def has_pending_work(home, project, now):
     try:
         if path.stat().st_mtime >= now - MAX_RETRY_WINDOW:
             history = load_history(path)
-            return any(status in ('starting', 'retrying', 'uncertain') for status in history.values())
+            return any(status in ('starting', 'retrying', 'uncertain', 'waiting_tools') for status in history.values())
     except (OSError, ValueError):
         pass
     return False
@@ -1080,7 +1146,7 @@ def load_history(path, lock=None):
         raise ValueError("invalid state")
     for digest, status in history.items():
         if not re.fullmatch(r"[a-f0-9]{64}", digest) or status not in (
-                "starting", "failed", "uncertain", "completed", "draft", "retrying"):
+                "starting", "failed", "uncertain", "completed", "draft", "retrying", "waiting_tools"):
             raise ValueError("invalid state entry")
     return history
 
@@ -1552,7 +1618,8 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
                 recovery=None, session=None, sessions=None, retry_path=None, retry=None, kind=None):
     digest = current[1]
     if retry is None:
-        if history.get(digest) not in (None, "failed"):
+        waiting = managed and kind == 'limit' and history.get(digest) == 'waiting_tools'
+        if not waiting and history.get(digest) not in (None, "failed"):
             return None
     elif history.get(digest) not in ("retrying", "starting"):
         return None
@@ -1934,8 +2001,11 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
         if pending_retry is None and not desktop and sessions.is_dir():
             pending_retry = recover_legacy_rate_limit_retry(
                 state_path, retry_path, history, sessions, project, target, since)
-        if not had_starting and 'uncertain' in history.values():
+        latest_status = next(reversed(history.values()), None)
+        if not had_starting and latest_status == 'uncertain':
             print("存在结果待核对的交接，请在 Codex 检查历史会话。", flush=True)
+        if latest_status == 'waiting_tools':
+            print('PIRTEN_RESULT 10', flush=True)
         reported = None
         print('已开始监听 Pirten 交接。' if managed else '等待本项目下一次 Pirten 交接，Ctrl+C 取消。', flush=True)
         if pending_retry is not None:
@@ -1954,11 +2024,16 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
         while not wait(2):
             now = time.time()
             scan_since = min(since, now - 3600) if reported is None else now - 3600
+            # Only a pre-launch tool hold can be retried. An uncertain CLI outcome is never a hold.
+            waiting = None
+            if managed and next(reversed(history.values()), None) == 'waiting_tools':
+                waiting = next(reversed(history))
+                scan_since = min(scan_since, now - MAX_RETRY_WINDOW)
             if recovered or 'starting' in history.values():
                 scan_since = min(scan_since, since - MAX_RETRY_WINDOW)
             if pending_retry is not None:
                 scan_since = min(scan_since, max(pending_retry["guard_since"], now - MAX_RETRY_WINDOW - 3600))
-            # Reconstruct recent sessions on reload, but never start work from old errors.
+            # Old errors are eligible only through an explicitly tracked recovery.
             recent = changed_sessions(sessions, project, cache, scan_since)
             if 'starting' in history.values():
                 recovered = reconcile_starting(state_path, history, recent, now, show)
@@ -2001,8 +2076,19 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
             fresh = current and current[0] >= since and (not previous or previous[1] != current[1])
             candidates = [s for s in recent if current and current[1] not in history
                           and (fresh or s is recovered) and s.candidate(current[0])]
-            limits = [s for s in recent if s.complete and s.limited and (s.finished >= since or s is recovered)
-                      and recovery_id(s) not in history]
+            limits = []
+            for session in recent:
+                if not session.complete or not session.limited:
+                    continue
+                digest = recovery_id(session)
+                if digest == waiting:
+                    if now - session.finished >= MAX_RETRY_WINDOW:
+                        record_status(state_path, history, digest, 'uncertain')
+                        print('到限后等待工具返回已超时，结果待核对。', flush=True)
+                    elif not session.pending:
+                        limits.append(session)
+                elif digest not in history and (session.finished >= since or session is recovered):
+                    limits.append(session)
             if recovered and (not limits or now - recovered.finished >= 5):
                 recovered = None
             if not candidates and not limits:
@@ -2034,7 +2120,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
             else:
                 session = limits[0]
                 # Wait for late tool results, an abort, or a manual follow-up before claiming the turn.
-                if now - session.finished < 5:
+                if now - max(session.finished, session.last_activity) < 5:
                     continue
                 digest = recovery_id(session)
                 status, prompt = session.recovery(current, history)
@@ -2046,7 +2132,8 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
                 if not (project / '.git').exists() or project.resolve() != project:
                     status, prompt = 11, None
                 if not prompt:
-                    record_status(state_path, history, digest, 'uncertain')
+                    status_name = 'waiting_tools' if managed and status == 10 else 'uncertain'
+                    record_status(state_path, history, digest, status_name)
                     print('PIRTEN_RESULT', status, flush=True)
                     if not managed:
                         raise SystemExit('达到调用上限，请核对原任务与项目后手动续接。')
