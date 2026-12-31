@@ -766,6 +766,54 @@ class RateLimitRetryTests(unittest.TestCase):
             runner['watch'](self.project, self.root, 'mock', managed=True, show=True)
         return launch, show
 
+    def test_running_cli_publishes_only_its_own_incremental_progress_before_exit(self):
+        path = self.child_path()
+        cli = runner['launch']
+        samples = []
+        records = [
+            self.make_record(self.now, 'session_meta', cwd=str(self.project), source='exec',
+                             model_provider='magpie', id=self.thread_id),
+            self.make_record(self.now, 'event_msg', type='task_started', turn_id='child'),
+            self.make_record(self.now, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='child'),
+            self.make_record(self.now, 'event_msg', type='token_count'),
+        ]
+        clock = [self.now]
+
+        def events():
+            yield json.dumps({'type': 'thread.started', 'thread_id': self.thread_id})
+            yield None  # No rollout yet. The previous thread already has 100 usage events.
+            self.assertFalse(samples)
+            self.write_jsonl(path, records)
+            clock[0] += 3
+            yield None
+            self.assertEqual(samples, [(1, 0)])
+            with path.open('a', encoding='utf-8') as stream:
+                cmd = self.make_record(self.now + 2, 'response_item', type='function_call', call_id='pending')
+                stream.write(json.dumps(cmd) + '\n')
+                stream.write(json.dumps(self.make_record(self.now + 3, 'event_msg', type='token_count')))
+            clock[0] += 3
+            yield None  # Partial line must not cause a spurious update.
+            self.assertEqual(samples, [(1, 0)])
+            with path.open('a', encoding='utf-8') as stream:
+                stream.write('\n')
+            clock[0] += 3
+            yield None
+            self.assertEqual(samples, [(1, 0), (2, 1)])
+            clock[0] += 3
+            yield json.dumps({'type': 'turn.completed'})
+
+        def report(child):
+            samples.append((child.calls, len(child.pending)))
+
+        with patch('subprocess.Popen') as spawn, patch('time.monotonic', side_effect=lambda: clock[0]), \
+                patch.dict(cli.__globals__, progress=report):
+            process = spawn.return_value.__enter__.return_value
+            process.stdout = events()
+            process.wait.return_value = 0
+            cli('codex', self.project, 'magpie', 'pirten/demo', managed=True, sessions=self.root / 'sessions')
+            spawn.assert_called_once()
+        self.assertEqual(samples, [(1, 0), (2, 1)])
+
     def test_restart_matches_completed_thread_without_relaunching(self):
         state, digest = self.interrupted_watch('success')
         launch, show = self.restart_watcher(self.now + 1000)
@@ -826,6 +874,12 @@ class RateLimitRetryTests(unittest.TestCase):
             self.restart_watcher(self.now + 12)[0].assert_not_called()
         runner['record_status'](state, {}, digest, 'waiting_tools')
         self.restart_watcher(self.now + runner['MAX_RETRY_WINDOW'] + 1)[0].assert_not_called()
+        self.assertEqual(runner['load_history'](state)[digest], 'uncertain')
+        self.source_file.unlink()
+        runner['record_status'](state, {}, digest, 'waiting_tools')
+        os.utime(state, (self.now, self.now))
+        self.restart_watcher(self.now + runner['MAX_RETRY_WINDOW'] + 1)[0].assert_not_called()
+        self.assertEqual(runner['load_history'](state)[digest], 'uncertain')
         for change in [dict(type='message', role='user', content='暂停'),
                        dict(type='function_call', name='exec', call_id='new')]:
             self.write_jsonl(self.source_file, records + [self.make_record(self.now + 4, 'response_item', **change)])

@@ -62,6 +62,9 @@ function watcherMessage(entry, line) {
   if (line.includes('已开始监听')) {
     markReady(entry)
     listenerStatus()
+  } else if (line.startsWith('新会话 ')) {
+    entry.metrics = null
+    listenerStatus()
   } else if (line.includes('续跑结束')) listenerStatus(1)
   else if (line.includes('已请求打开 Codex')) listenerStatus(2)
   else if (line.includes('启动失败')) listenerStatus(3)

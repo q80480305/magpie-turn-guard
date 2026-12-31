@@ -242,7 +242,7 @@ test('health panel reports 429 retries, exhaustion and pending tools independent
   assert.match(fields['health-listener'].textContent, /信任配置/)
 })
 
-test('server publishes 429 retry and retrying-resume states into listener.css', async t => {
+test('server clears the previous count on a new thread and reports 429 retries', async t => {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'server-429-')))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const project = join(dir, 'proj')
@@ -258,6 +258,8 @@ test('server publishes 429 retry and retrying-resume states into listener.css', 
     '    sys.stdin.read()',
     '    sys.exit(0)',
     'print("已开始监听 Pirten 交接。", flush=True)',
+    'print("PIRTEN_COUNT 100000 100 188332 0", flush=True)',
+    'print("新会话 22222222-2222-4222-8222-222222222222", flush=True)',
     'print("PIRTEN_RESULT 14", flush=True)',
     'time.sleep(0.15)',
     'print("触发限流后正在重试续接，继续使用原 Codex CLI 会话。", flush=True)',
@@ -273,6 +275,7 @@ test('server publishes 429 retry and retrying-resume states into listener.css', 
     await isolatedGuard({}, { pirtenAutoEnabled: true, providers: ['pirten'] })
     await waitUntil(() => logs.some(l => l.includes('持续 429 限流未恢复')), 'expected 429 status logs', logs)
     const css = readFileSync(join(dir, 'page', 'listener.css'), 'utf8')
+    assert.doesNotMatch(css, /--guard-(counted|recorded|inputTokens|outstanding):/)
     assert.match(css, /--guard-result:15;/)
     assert.ok(logs.some(l => l.includes('触发 429 限流，正在退避自动重试')), logs.join('\n'))
     assert.ok(logs.some(l => l.includes('正在重试续接')), logs.join('\n'))

@@ -982,8 +982,29 @@ def stop_process(process):
     return sent
 
 
+def follow_cli_progress(sessions, project, thread_id, child):
+    # The main watcher is blocked in launch until the CLI exits. Only follow its registered thread.
+    try:
+        if child is None:
+            path = find_session_file(sessions, project, thread_id)
+            if path is None:
+                return None
+            child = Session(path, project)
+        elif unchanged(child):
+            return child
+        elif not safe_relpath(sessions, child.path):
+            return None
+        child.read()
+        if child.complete and child.session_id == thread_id and child.source == 'exec' and child.model and child.observed:
+            progress(child)
+        return child
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        # A partial or unavailable rollout must not change the CLI's actual outcome.
+        return None
+
+
 def launch(binary, project, provider, model, effort=None, managed=False, show=False, recovery=None,
-           resume_thread=None, already_opened=False, on_thread=None):
+           resume_thread=None, already_opened=False, on_thread=None, sessions=None):
     if resume_thread is not None and not valid_thread_id(resume_thread):
         raise ValueError("invalid thread_id")
     command = [binary, "exec", "--cd", str(project), "--sandbox", "workspace-write",
@@ -1023,9 +1044,14 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         opened = already_opened
         show_progress = show and not opened
         exit_deadline = None
+        tracked = None
+        next_poll = 0
         for line in cli_lines(process, process.stdout):
             if exit_deadline is not None and time.monotonic() >= exit_deadline:
                 break
+            if managed and sessions and not completed and valid_thread_id(thread_id) and time.monotonic() >= next_poll:
+                tracked = follow_cli_progress(sessions, project, thread_id, tracked)
+                next_poll = time.monotonic() + 2
             if line is None:
                 continue
             try:
@@ -1658,10 +1684,10 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
             elif resume_thread:
                 launch(binary, project, *candidate, managed=managed, show=show,
                        recovery=RETRY_PROMPT, resume_thread=resume_thread, already_opened=retry["opened"],
-                       on_thread=remember_thread)
+                       on_thread=remember_thread, sessions=sessions)
             else:
                 launch(binary, project, *candidate, managed=managed, show=show, recovery=recovery,
-                       on_thread=remember_thread)
+                       on_thread=remember_thread, sessions=sessions)
         except SessionLimit:
             record_status(path, history, digest, "completed")
             print("续接会话到限，正在自动核对下一次交接。", flush=True)
@@ -2027,8 +2053,13 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
             # Only a pre-launch tool hold can be retried. An uncertain CLI outcome is never a hold.
             waiting = None
             if managed and next(reversed(history.values()), None) == 'waiting_tools':
-                waiting = next(reversed(history))
-                scan_since = min(scan_since, now - MAX_RETRY_WINDOW)
+                digest = next(reversed(history))
+                if now - state_path.stat().st_mtime >= MAX_RETRY_WINDOW:
+                    record_status(state_path, history, digest, 'uncertain')
+                    print('到限后等待工具返回已超时，结果待核对。', flush=True)
+                else:
+                    waiting = digest
+                    scan_since = min(scan_since, now - MAX_RETRY_WINDOW)
             if recovered or 'starting' in history.values():
                 scan_since = min(scan_since, since - MAX_RETRY_WINDOW)
             if pending_retry is not None:
