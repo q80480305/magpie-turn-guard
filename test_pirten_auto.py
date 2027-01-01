@@ -143,6 +143,209 @@ class WindowsCompatTests(unittest.TestCase):
             runner["launch"]("codex", "/tmp/demo", "magpie", "pirten/model", managed=True)
             self.assertEqual(spawn.call_args.kwargs.get("encoding"), "utf-8")
 
+    def test_find_handoff_bash_non_windows_uses_shutil_which(self):
+        for platform in ("darwin", "linux"):
+            with self.subTest(platform=platform), patch.object(sys, "platform", platform), \
+                    patch("shutil.which", return_value="/usr/bin/bash") as which:
+                self.assertEqual(runner["find_handoff_bash"](), "/usr/bin/bash")
+                which.assert_called_once_with("bash")
+
+    def test_is_wsl_bash_identifies_windows_wsl_stubs(self):
+        env = {
+            "SystemRoot": r"C:\Windows",
+            "LOCALAPPDATA": r"C:\Users\alice\AppData\Local",
+            "ProgramFiles": r"C:\Program Files",
+        }
+        wsl_paths = [
+            r"C:\WINDOWS\system32\bash.EXE",
+            r"C:/Windows/System32/bash.exe",
+            r"C:\Windows\Sysnative\bash.exe",
+            r"C:\Windows\SysWOW64\bash.exe",
+            r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\bash.EXE",
+            r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\MicrosoftCorporationII.WindowsSubsystemForLinux_8wekyb3d8bbwe\bash.exe",
+            r"C:\Program Files\WSL\bash.exe",
+        ]
+        for path in wsl_paths:
+            with self.subTest(wsl=path):
+                self.assertTrue(runner["is_wsl_bash"](path, env))
+        # App Execution Aliases in WindowsApps can raise OSError on resolve().
+        with patch.object(Path, "resolve", side_effect=OSError("unresolvable reparse point")):
+            self.assertTrue(runner["is_wsl_bash"](r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\bash.exe", env))
+        for path in (
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\msys64\usr\bin\bash.exe",
+            r"C:\cygwin64\bin\bash.exe",
+        ):
+            with self.subTest(valid=path):
+                self.assertFalse(runner["is_wsl_bash"](path, env))
+
+    def test_find_handoff_bash_skips_wsl_stubs_and_cwd_decoy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            win = root / "Windows"
+            sys32 = win / "System32"
+            apps = root / "LocalAppData" / "Microsoft" / "WindowsApps"
+            msys = root / "msys64" / "usr" / "bin"
+            cwd_dir = root / "cwd"
+            for d in (sys32, apps, msys, cwd_dir):
+                d.mkdir(parents=True)
+            (sys32 / "bash.exe").write_bytes(b"")
+            (apps / "bash.exe").write_bytes(b"")
+            (cwd_dir / "bash.exe").write_bytes(b"")
+            real_bash = msys / "bash.exe"
+            real_bash.write_bytes(b"")
+            env = {
+                "SystemRoot": str(win),
+                "LOCALAPPDATA": str(root / "LocalAppData"),
+                "PATH": os.pathsep.join([str(sys32), str(sys32), str(apps), f'"{msys}"']),
+                "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+            }
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(cwd_dir)
+                with patch.object(sys, "platform", "win32"):
+                    self.assertEqual(runner["find_handoff_bash"](env), str(real_bash))
+            finally:
+                os.chdir(old_cwd)
+
+    def test_find_handoff_bash_derives_git_bash_from_git_layouts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            win = root / "Windows"
+            sys32 = win / "System32"
+            sys32.mkdir(parents=True)
+            (sys32 / "bash.exe").write_bytes(b"")
+
+            # 1. Standard Git\cmd\git.exe prefers Git\bin\bash.exe over Git\usr\bin\bash.exe.
+            git_root = root / "CustomGit"
+            (git_root / "cmd").mkdir(parents=True)
+            (git_root / "bin").mkdir(parents=True)
+            (git_root / "usr" / "bin").mkdir(parents=True)
+            (git_root / "cmd" / "git.exe").write_bytes(b"")
+            bin_bash = git_root / "bin" / "bash.exe"
+            usr_bash = git_root / "usr" / "bin" / "bash.exe"
+            bin_bash.write_bytes(b"")
+            usr_bash.write_bytes(b"")
+            shim_dir = root / "OtherShim"
+            shim_dir.mkdir()
+            (shim_dir / "git.exe").write_bytes(b"")
+
+            env = {
+                "SystemRoot": str(win),
+                "PATH": os.pathsep.join([str(sys32), str(shim_dir), str(git_root / "cmd")]),
+                "PATHEXT": ".EXE;.CMD",
+            }
+            with patch.object(sys, "platform", "win32"):
+                self.assertEqual(runner["find_handoff_bash"](env), str(bin_bash))
+                # Falls back to usr\bin\bash.exe if bin\bash.exe is absent.
+                bin_bash.unlink()
+                self.assertEqual(runner["find_handoff_bash"](env), str(usr_bash))
+
+            # 2. Git\mingw64\bin\git.exe resolves back to Git\usr\bin\bash.exe.
+            mingw_bin = git_root / "mingw64" / "bin"
+            mingw_bin.mkdir(parents=True)
+            (mingw_bin / "git.exe").write_bytes(b"")
+            env["PATH"] = os.pathsep.join([str(sys32), str(mingw_bin)])
+            with patch.object(sys, "platform", "win32"):
+                self.assertEqual(runner["find_handoff_bash"](env), str(usr_bash))
+
+            # 3. Scoop shim derives scoop\apps\git\current\bin\bash.exe.
+            scoop = root / "scoop"
+            (scoop / "shims").mkdir(parents=True)
+            (scoop / "apps" / "git" / "current" / "bin").mkdir(parents=True)
+            (scoop / "shims" / "git.exe").write_bytes(b"")
+            scoop_bash = scoop / "apps" / "git" / "current" / "bin" / "bash.exe"
+            scoop_bash.write_bytes(b"")
+            env["PATH"] = os.pathsep.join([str(sys32), str(scoop / "shims")])
+            with patch.object(sys, "platform", "win32"):
+                self.assertEqual(runner["find_handoff_bash"](env), str(scoop_bash))
+
+    def test_find_handoff_bash_falls_back_to_standard_git_installs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            win = root / "Windows"
+            sys32 = win / "System32"
+            sys32.mkdir(parents=True)
+            (sys32 / "bash.exe").write_bytes(b"")
+            prog64 = root / "ProgramFiles64"
+            prog_bash = prog64 / "Git" / "bin" / "bash.exe"
+            prog_bash.parent.mkdir(parents=True)
+            prog_bash.write_bytes(b"")
+
+            env = {
+                "SystemRoot": str(win),
+                "PATH": str(sys32),
+                "ProgramW6432": str(prog64),
+            }
+            with patch.object(sys, "platform", "win32"):
+                self.assertEqual(runner["find_handoff_bash"](env), str(prog_bash))
+
+            # Per-user install under LOCALAPPDATA\Programs\Git when ProgramFiles has no Git.
+            prog_bash.unlink()
+            local_app = root / "LocalApp"
+            local_bash = local_app / "Programs" / "Git" / "bin" / "bash.exe"
+            local_bash.parent.mkdir(parents=True)
+            local_bash.write_bytes(b"")
+            env["LOCALAPPDATA"] = str(local_app)
+            with patch.object(sys, "platform", "win32"):
+                self.assertEqual(runner["find_handoff_bash"](env), str(local_bash))
+
+    def test_watch_skips_rule_setup_when_only_wsl_bash_is_present(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            project = root / "repo"
+            (project / ".git").mkdir(parents=True)
+            home = root / "codex_home"
+            home.mkdir()
+            (home / "config.toml").write_text(
+                f'[projects.{json.dumps(str(project))}]\ntrust_level = "trusted"\n', encoding="utf-8")
+            win = root / "Windows"
+            sys32 = win / "System32"
+            sys32.mkdir(parents=True)
+            (sys32 / "bash.exe").write_bytes(b"")
+            wsl_only_env = {"SystemRoot": str(win), "PATH": str(sys32)}
+            polls = iter([True])
+            with patch.object(sys, "platform", "win32"), \
+                    patch.dict(os.environ, wsl_only_env, clear=True), \
+                    patch.dict(runner["watch"].__globals__,
+                               lock_file=lambda _: None,
+                               watch_stdin=lambda: lambda timeout: next(polls) if timeout else False), \
+                    patch("subprocess.run") as setup, \
+                    patch("builtins.print") as report:
+                runner["watch"](project, home, "codex", managed=True)
+            setup.assert_not_called()
+            printed = [c.args[0] for c in report.call_args_list if c.args]
+            self.assertTrue(any("未找到 bash" in line for line in printed), printed)
+            self.assertTrue(any("已开始监听 Pirten 交接" in line for line in printed), printed)
+
+    def test_watch_appends_bash_dir_to_ctl_sh_path_on_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            project = root / "repo"
+            (project / ".git").mkdir(parents=True)
+            home = root / "codex_home"
+            home.mkdir()
+            (home / "config.toml").write_text(
+                f'[projects.{json.dumps(str(project))}]\ntrust_level = "trusted"\n', encoding="utf-8")
+            usr_bin = root / "Git" / "usr" / "bin"
+            usr_bin.mkdir(parents=True)
+            bash_path = usr_bin / "bash.exe"
+            bash_path.write_bytes(b"")
+            polls = iter([True])
+            with patch.object(sys, "platform", "win32"), \
+                    patch.dict(os.environ, {"PATH": str(root / "other")}, clear=True), \
+                    patch.dict(runner["watch"].__globals__,
+                               lock_file=lambda _: None,
+                               find_handoff_bash=lambda: str(bash_path),
+                               watch_stdin=lambda: lambda timeout: next(polls) if timeout else False), \
+                    patch("subprocess.run") as setup:
+                runner["watch"](project, home, "codex", managed=True)
+            setup.assert_called_once()
+            self.assertEqual(setup.call_args.args[0][0], str(bash_path))
+            passed_path = setup.call_args.kwargs["env"]["PATH"].split(os.pathsep)
+            self.assertIn(str(usr_bin), passed_path)
+
 
 class LaunchPipeTests(unittest.TestCase):
     def run_cli(self, after_completion):
@@ -472,9 +675,8 @@ class LimitRecoveryTests(unittest.TestCase):
         launch = Mock()
         for _ in range(2):
             polls = iter([False, False, True])
-            with patch.dict(runner['watch'].__globals__, launch=launch,
-                            watch_stdin=lambda: lambda timeout: next(polls) if timeout else False), \
-                    patch('shutil.which', return_value=None):
+            with patch.dict(runner['watch'].__globals__, launch=launch, find_handoff_bash=lambda: None,
+                            watch_stdin=lambda: lambda timeout: next(polls) if timeout else False):
                 runner['watch'](self.project, self.root, 'mock', managed=True, show=True,
                                 watch_since_ms=int((self.now - 20) * 1000))
         launch.assert_called_once()
@@ -847,9 +1049,9 @@ class RateLimitRetryTests(unittest.TestCase):
         launch = Mock()
         show = Mock()
         polls = iter([False, False, True])
-        with patch.dict(runner['watch'].__globals__, launch=launch, show_thread=show,
+        with patch.dict(runner['watch'].__globals__, launch=launch, show_thread=show, find_handoff_bash=lambda: None,
                         watch_stdin=lambda: lambda timeout: next(polls) if timeout else False), \
-                patch('shutil.which', return_value=None), patch('time.time', return_value=now):
+                patch('time.time', return_value=now):
             runner['watch'](self.project, self.root, 'mock', managed=True, show=True)
         return launch, show
 
@@ -931,9 +1133,9 @@ class RateLimitRetryTests(unittest.TestCase):
         records, digest = self.simulate_late_tool()
         state, _ = self.state_paths()
         polls = iter([False, False, True])
-        with patch.dict(runner['watch'].__globals__, launch=Mock(),
+        with patch.dict(runner['watch'].__globals__, launch=Mock(), find_handoff_bash=lambda: None,
                         watch_stdin=lambda: lambda timeout: next(polls) if timeout else False) as scope, \
-                patch('shutil.which', return_value=None), patch('time.time', return_value=self.now), \
+                patch('time.time', return_value=self.now), \
                 patch('builtins.print') as report:
             runner['watch'](self.project, self.root, 'mock', managed=True, watch_since_ms=(self.now - 60) * 1000)
             scope['launch'].assert_not_called()
@@ -1106,8 +1308,7 @@ class RateLimitRetryTests(unittest.TestCase):
 
         with patch('subprocess.Popen', side_effect=fake_popen), \
                 patch.dict(runner['watch'].__globals__, watch_stdin=lambda: disconnect_first,
-                           show_thread=Mock()) as scope, \
-                patch('shutil.which', return_value=None), \
+                           show_thread=Mock(), find_handoff_bash=lambda: None) as scope, \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
             scope['show_thread'].assert_not_called()
@@ -1145,8 +1346,7 @@ class RateLimitRetryTests(unittest.TestCase):
 
         with patch('subprocess.Popen', side_effect=fake_popen), \
                 patch.dict(runner['watch'].__globals__, watch_stdin=lambda: disconnect_second,
-                           show_thread=Mock()) as scope, \
-                patch('shutil.which', return_value=None), \
+                           show_thread=Mock(), find_handoff_bash=lambda: None) as scope, \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
             scope['show_thread'].assert_called_once_with(self.thread_id)
@@ -1302,9 +1502,8 @@ class RateLimitRetryTests(unittest.TestCase):
                 polls[0] += 1
                 return polls[0] > 1
             return _disc
-        with patch.dict(runner['watch'].__globals__, launch=launch,
+        with patch.dict(runner['watch'].__globals__, launch=launch, find_handoff_bash=lambda: None,
                         watch_stdin=one_poll), \
-                patch('shutil.which', return_value=None), \
                 patch('time.time', return_value=restart_now):
             runner['watch'](self.project, self.root, 'mock', managed=True)
         launch.assert_not_called()
@@ -1324,9 +1523,8 @@ class RateLimitRetryTests(unittest.TestCase):
             self.make_record(self.now + 5, 'response_item', type='message', role='user', content='我手动继续'),
         ])
         self.write_jsonl(child_file, child_records, mtime=self.now + 5)
-        with patch.dict(runner['watch'].__globals__, launch=launch,
+        with patch.dict(runner['watch'].__globals__, launch=launch, find_handoff_bash=lambda: None,
                         watch_stdin=one_poll), \
-                patch('shutil.which', return_value=None), \
                 patch('time.time', return_value=self.now + 30):
             runner['watch'](self.project, self.root, 'mock', managed=True)
         launch.assert_not_called()
@@ -1591,9 +1789,8 @@ class RateLimitRetryTests(unittest.TestCase):
         runner['write_json_atomic'](state_path, hist)
         runner['clear_retry'](retry_path)
         launch = Mock()
-        with patch.dict(runner['watch'].__globals__, launch=launch,
+        with patch.dict(runner['watch'].__globals__, launch=launch, find_handoff_bash=lambda: None,
                         watch_stdin=lambda: lambda timeout: timeout > 0), \
-                patch('shutil.which', return_value=None), \
                 patch('time.time', return_value=self.now + 3600):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=True)
         launch.assert_not_called()
@@ -1611,9 +1808,8 @@ class RateLimitRetryTests(unittest.TestCase):
                 clock[0] += 20
                 return False
             return True
-        with patch.dict(runner['watch'].__globals__, launch=launch,
+        with patch.dict(runner['watch'].__globals__, launch=launch, find_handoff_bash=lambda: None,
                         watch_stdin=lambda: step_disc), \
-                patch('shutil.which', return_value=None), \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
         launch.assert_called_once()
@@ -1904,8 +2100,7 @@ class RateLimitRetryTests(unittest.TestCase):
 
         with patch('subprocess.Popen', side_effect=fake_popen), \
                 patch.dict(runner['watch'].__globals__, watch_stdin=lambda: disconnect_one,
-                           show_thread=Mock()) as scope, \
-                patch('shutil.which', return_value=None), \
+                           show_thread=Mock(), find_handoff_bash=lambda: None) as scope, \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
             scope['show_thread'].assert_not_called()
@@ -1936,8 +2131,7 @@ class RateLimitRetryTests(unittest.TestCase):
 
         with patch('subprocess.Popen', side_effect=fake_popen), \
                 patch.dict(runner['watch'].__globals__, watch_stdin=lambda: disconnect_two,
-                           show_thread=Mock()) as scope, \
-                patch('shutil.which', return_value=None), \
+                           show_thread=Mock(), find_handoff_bash=lambda: None) as scope, \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
             self.assertEqual(scope['show_thread'].call_args_list, [call(self.thread_id_2), call(self.thread_id_2)])

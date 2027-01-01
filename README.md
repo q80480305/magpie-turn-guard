@@ -68,7 +68,7 @@
 
 插件每 3 秒核对本机 Codex 的 `config.toml` 和近期会话，使用 `CODEX_HOME`（默认 `~/.codex`）。当会话工作目录是 Codex 已明确标记为 `trusted` 的 Git 项目根目录，且最近一小时有原生 Pirten 会话活动时，自动为该项目启动一个监听器。不同项目独立续跑，同一目录的多个会话共用一份 `HANDOFF.md`，请避免同时交接。项目空闲后会释放监听器，仍需恢复的任务和 429 重试会保留。撤销信任或关闭监听会停止后续自动续接。
 
-需要本机 Windows、macOS 或 Linux（桌面交接仅 macOS）、Codex CLI 和支持 TOML 的 Python 3.9+（3.11 起内置，3.9/3.10 可使用现有的 `tomli` 或 pip 内置版本）。请保持 Magpie 插件宿主运行。Windows 下写入项目交接规则需要 PATH 中有 `bash`（如 Git for Windows），缺少时跳过该步。
+需要本机 Windows、macOS 或 Linux（桌面交接仅 macOS）、Codex CLI 和支持 TOML 的 Python 3.9+（3.11 起内置，3.9/3.10 可使用现有的 `tomli` 或 pip 内置版本）。请保持 Magpie 插件宿主运行。Windows 下写入项目交接规则会自动跳过 WSL 的 `bash.exe`，优先使用 PATH 中的非 WSL `bash` 或 Git for Windows 自带的 Git Bash，未找到时跳过该步。
 
 - 仅在原会话使用直连供应商 ID `pirten` 或 Magpie 明确的 `pirten/模型名` 时使用。聚合路由和其他别名无法确认目标，监听器会跳过。请在同一 Codex 配置环境运行。
 - 助手按规则写入包含目标、已完成、验证、下一步、约束的五节 `HANDOFF.md`，正常结束并明确提示新开会话。监听器也能识别「请新开一个会话，阅读 HANDOFF.md 继续执行」或提及 `HANDOFF.md` 并单独列出 `持续任务：HANDOFF｜…` 的收尾回复。监听器会核对启动后的文件变更和当前项目的 Codex 完成事件。请避免同一项目同时进行多个交接。

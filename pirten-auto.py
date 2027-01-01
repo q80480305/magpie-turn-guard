@@ -1164,6 +1164,180 @@ def lock_file(stream):
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def _env_get(env, *names):
+    folded = {k.upper(): v for k, v in env.items()}
+    for name in names:
+        value = folded.get(name.upper())
+        if value:
+            return value
+    return ""
+
+
+def _norm_win_path(path):
+    return os.path.normpath(str(path).replace("\\", "/")).replace("\\", "/").lower()
+
+
+def is_wsl_bash(path, env=None):
+    env = os.environ if env is None else env
+    system_root = _env_get(env, "SystemRoot", "WINDIR") or r"C:\Windows"
+    blocked_files = {
+        _norm_win_path(os.path.join(system_root, subdir, name))
+        for subdir in ("System32", "Sysnative", "SysWOW64")
+        for name in ("bash.exe", "bash")
+    }
+    local_app_data = _env_get(env, "LOCALAPPDATA")
+    windows_apps_prefixes = []
+    if local_app_data:
+        wa = _norm_win_path(os.path.join(local_app_data, "Microsoft", "WindowsApps")).rstrip("/")
+        windows_apps_prefixes.append(wa + "/")
+        blocked_files.add(wa + "/bash.exe")
+        blocked_files.add(wa + "/bash")
+    for prog in (_env_get(env, "ProgramFiles"), _env_get(env, "ProgramW6432"), r"C:\Program Files"):
+        if prog:
+            blocked_files.add(_norm_win_path(os.path.join(prog, "WSL", "bash.exe")))
+
+    candidates = [path]
+    try:
+        resolved = Path(path).resolve()
+    except OSError:
+        resolved = None
+    if resolved is not None:
+        candidates.append(resolved)
+
+    for item in candidates:
+        norm = _norm_win_path(item)
+        if norm in blocked_files:
+            return True
+        leaf = norm.rsplit("/", 1)[-1]
+        if leaf in ("bash.exe", "bash"):
+            if norm.endswith("/microsoft/windowsapps/" + leaf):
+                return True
+            if any(norm.startswith(prefix) for prefix in windows_apps_prefixes):
+                return True
+            if "/windowsapps/microsoftcorporationii.windowssubsystemforlinux" in norm:
+                return True
+    return False
+
+
+def _windows_path_matches(command, env):
+    path_value = _env_get(env, "PATH")
+    if not path_value:
+        return
+    allowed = {".com", ".exe", ".bat", ".cmd"}
+    raw_ext = _env_get(env, "PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+    exts = []
+    for ext in raw_ext.split(";"):
+        ext = ext.strip().lower()
+        if ext and not ext.startswith("."):
+            ext = "." + ext
+        if ext in allowed and ext not in exts:
+            exts.append(ext)
+    if not exts:
+        exts = [".com", ".exe", ".bat", ".cmd"]
+    seen_dirs = set()
+    for raw_entry in path_value.split(os.pathsep):
+        entry = raw_entry.strip().strip('"').strip()
+        if not entry:
+            continue
+        norm_dir = _norm_win_path(entry)
+        if norm_dir in seen_dirs:
+            continue
+        seen_dirs.add(norm_dir)
+        base = Path(entry)
+        try:
+            if not base.is_dir():
+                continue
+        except OSError:
+            continue
+        for ext in exts:
+            candidate = base / (command + ext)
+            try:
+                if candidate.is_file():
+                    yield str(candidate)
+                    break
+            except OSError:
+                continue
+
+
+def _git_bash_candidates(git_path):
+    variants = [Path(git_path)]
+    try:
+        resolved = variants[0].resolve()
+        if resolved != variants[0]:
+            variants.append(resolved)
+    except OSError:
+        pass
+    seen = set()
+    for variant in variants:
+        parent = variant.parent
+        grand = parent.parent
+        great = grand.parent
+        for candidate in (
+            parent / "bash.exe",
+            grand / "bin" / "bash.exe",
+            grand / "usr" / "bin" / "bash.exe",
+            great / "bin" / "bash.exe",
+            great / "usr" / "bin" / "bash.exe",
+            grand / "apps" / "git" / "current" / "bin" / "bash.exe",
+            grand / "apps" / "git" / "current" / "usr" / "bin" / "bash.exe",
+        ):
+            key = _norm_win_path(candidate)
+            if key not in seen:
+                seen.add(key)
+                yield candidate
+
+
+def find_handoff_bash(env=None):
+    if sys.platform != "win32":
+        if env is None:
+            return shutil.which("bash")
+        return shutil.which("bash", path=_env_get(env, "PATH"))
+
+    env = os.environ if env is None else env
+    # On Windows, System32/WindowsApps bash.exe launches WSL and cannot execute Windows drive paths.
+    for candidate in _windows_path_matches("bash", env):
+        if not is_wsl_bash(candidate, env):
+            return candidate
+
+    for git_path in _windows_path_matches("git", env):
+        for candidate in _git_bash_candidates(git_path):
+            try:
+                if candidate.is_file() and not is_wsl_bash(candidate, env):
+                    return str(candidate)
+            except OSError:
+                continue
+
+    fallback_roots = []
+    for var in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+        base = _env_get(env, var)
+        if base:
+            fallback_roots.append(Path(base) / "Git")
+    local_app_data = _env_get(env, "LOCALAPPDATA")
+    if local_app_data:
+        fallback_roots.append(Path(local_app_data) / "Programs" / "Git")
+    scoop = _env_get(env, "SCOOP")
+    if scoop:
+        fallback_roots.append(Path(scoop) / "apps" / "git" / "current")
+    user_profile = _env_get(env, "USERPROFILE")
+    if user_profile:
+        fallback_roots.append(Path(user_profile) / "scoop" / "apps" / "git" / "current")
+
+    seen_roots = set()
+    for root in fallback_roots:
+        key = _norm_win_path(root)
+        if key in seen_roots:
+            continue
+        seen_roots.add(key)
+        for rel in (("bin", "bash.exe"), ("usr", "bin", "bash.exe")):
+            candidate = root.joinpath(*rel)
+            try:
+                if candidate.is_file() and not is_wsl_bash(candidate, env):
+                    return str(candidate)
+            except OSError:
+                continue
+    return None
+
+
 def load_history(path, lock=None):
     # Keep the original lock inode stable and import the pre-1.4.4 digest.
     if path.is_symlink():
@@ -2004,10 +2178,17 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
         if managed:
             if disconnected(0):
                 return
-            bash = shutil.which('bash')
+            bash = find_handoff_bash()
             if bash:
                 env = {**os.environ, "MAGPIE_PIRTEN_PROJECT_ONLY": "1",
                        "MAGPIE_PIRTEN_PYTHON": Path(sys.executable).as_posix(), "PYTHONIOENCODING": "utf-8"}
+                if sys.platform == "win32":
+                    bash_dir = str(Path(bash).parent)
+                    current_path = _env_get(env, "PATH")
+                    entries = {_norm_win_path(p.strip().strip('"')) for p in current_path.split(os.pathsep) if p.strip()}
+                    if _norm_win_path(bash_dir) not in entries:
+                        trimmed = current_path.rstrip(os.pathsep)
+                        env["PATH"] = f"{trimmed}{os.pathsep}{bash_dir}" if trimmed else bash_dir
                 script = Path(__file__).with_name("ctl.sh").as_posix()
                 try:
                     subprocess.run([bash, script, "pirten-handoff", "--project", str(project)],
