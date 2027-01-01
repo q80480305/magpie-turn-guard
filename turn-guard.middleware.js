@@ -1204,8 +1204,8 @@ function reportFailure(error, ctx) {
   if (!ctx?.state?.guardReport || !error || typeof error !== "object") return
   const message = [error.code, error.type, error.message].filter(v => typeof v === "string").join(" ")
   let advice = "请核对会话和工具执行结果后再继续"
-  if (/累计调用|会话已达.{0,8}轮|上下文.{0,18}上限|context_length_exceeded/i.test(message)) advice = "会话达到限制，请核对进度并通过 HANDOFF.md 交接"
-  else if (ctx?.status === 429 || /rate_limit|too_many_requests|429|免费额度已用完|concurrency\s+limit/i.test(message)) advice = "触发 429 限流或额度限制，自动续跑将按退避策略重试"
+  if (ctx?.status === 429 || /rate_limit|too_many_requests|429|免费额度已用完|concurrency\s+limit/i.test(message)) advice = "触发 429 限流或额度限制，自动续跑将按退避策略重试"
+  else if (/累计调用|会话已达.{0,8}轮|会话助手轮数已达到?上限|assistant_turns_limit|上下文.{0,18}上限|context_length_exceeded/i.test(message)) advice = "会话达到限制，请核对进度并通过 HANDOFF.md 交接"
   else if (/invalid_vault_reference|历史上下文引用无效/i.test(message)) advice = "历史引用失效，请使用安全恢复指令"
   else if (/tool.{0,20}(output|result)|工具结果缺失/i.test(message)) advice = "请检查工具调用及返回结果是否配对"
   else if (/reasoning|推理数据/i.test(message)) advice = "请核对模型与推理设置"

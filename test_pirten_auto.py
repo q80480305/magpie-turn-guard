@@ -496,6 +496,7 @@ class LimitRecoveryTests(unittest.TestCase):
 
     def test_session_limit_is_specific_to_a_reported_turn_or_call_cap(self):
         for message in (PIRTEN_TURN_LIMIT, 'Pirten 本会话已达到 60 轮限制',
+                        'Pirten 本会话累计调用已达 95 次上限', 'Pirten 本会话助手轮数已达上限。',
                         'Pirten 本会话累计调用次数已超过80次上限', 'Pirten 当前会话已达 100 轮上限'):
             self.assertTrue(runner['limit_error']({'message': message}), message)
             self.assertFalse(runner['rate_limit_error']({'message': message}), message)
@@ -503,6 +504,20 @@ class LimitRecoveryTests(unittest.TestCase):
                         'Pirten 每分钟请求已达 80 次上限 (HTTP 429)', 'Pirten 当前会话已达 0 轮上限',
                         '当前会话已达 80 轮上限', 'Pirten 上限为 80 轮 (HTTP 400, invalid_request_error)'):
             self.assertFalse(runner['limit_error']({'message': message}), message)
+
+    def test_structured_assistant_turn_limit_requires_a_terminal_error(self):
+        code = 'assistant_turns_limit'
+        self.records[-1]['payload']['error'] = {'message': json.dumps({'error': {'code': code}})}
+        self.assertTrue(self.read().limited)
+        self.assertTrue(runner['limit_error']({'type': code}))
+        self.assertFalse(runner['limit_error']({'message': code}))
+        for status in (401, 403, 429):
+            error = {'http_status_code': status, 'message': PIRTEN_TURN_LIMIT}
+            self.assertFalse(runner['limit_error'](error))
+            self.assertEqual(runner['rate_limit_error'](error), status == 429)
+        self.records[-1]['payload'].pop('error')
+        self.records[-1]['payload']['last_agent_message'] = PIRTEN_TURN_LIMIT
+        self.assertFalse(self.read().limited)
 
     def test_cli_reports_80_turn_limit_instead_of_generic_failure_or_429(self):
         for event in ({'type': 'error', 'message': PIRTEN_TURN_LIMIT},

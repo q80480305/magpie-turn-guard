@@ -104,6 +104,7 @@ def supported_source(meta):
 LIMIT = re.compile(
     r"(?:本|当前)?会话累计调用(?:次数)?已(?:达到?|超过)\s*[1-9][0-9]*\s*次(?:上限|限制)"
     r"|(?:本|当前)会话已(?:达到?|超过)\s*[1-9][0-9]*\s*轮(?:上限|限制)"
+    r"|(?:本|当前)会话助手轮数已达到?上限"
 )
 RATE_LIMIT = re.compile(
     r"(?:last status|unexpected status|http(?: status)?|status)\s*[:=]?\s*429\b"
@@ -182,7 +183,12 @@ def error_candidates(error):
 
 
 def limit_error(error):
+    # An explicit authentication or rate-limit status takes precedence over quoted messages.
+    if error_http_status(error) in (401, 403, 429):
+        return False
     for candidate in error_candidates(error):
+        if 'assistant_turns_limit' in (candidate.get('code'), candidate.get('type')):
+            return True
         message = candidate.get("message")
         if isinstance(message, str) and LIMIT.search(message) and (
                 "Pirten" in message or "invalid_request_error" in message
