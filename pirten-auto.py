@@ -99,8 +99,12 @@ def supported_source(meta):
     return meta.get('source') in ('cli', 'vscode', 'exec', 'appServer') and not meta.get('forked_from_id')
 
 
-# The watcher reads new records only. Keep counters separate from gateway estimates.
-LIMIT = re.compile(r"(?:本|当前)?会话累计调用(?:次数)?已(?:达到?|超过)\s*100\s*次(?:上限|限制)|(?:本|当前)会话已达\s*100\s*轮(?:上限|限制)")
+# Pirten counts assistant turns or calls, independently of local token_count events.
+# Match the reported session cap, never a threshold in the local counters.
+LIMIT = re.compile(
+    r"(?:本|当前)?会话累计调用(?:次数)?已(?:达到?|超过)\s*[1-9][0-9]*\s*次(?:上限|限制)"
+    r"|(?:本|当前)会话已(?:达到?|超过)\s*[1-9][0-9]*\s*轮(?:上限|限制)"
+)
 RATE_LIMIT = re.compile(
     r"(?:last status|unexpected status|http(?: status)?|status)\s*[:=]?\s*429\b"
     r"|\b429\s+too\s+many\s+requests\b"
@@ -769,7 +773,7 @@ def notify(level):
 
 def progress(session):
     level = sum(session.calls >= calls or session.tokens >= tokens for calls, tokens in
-                ((70, 160000), (78, 180000), (90, 220000)))
+                ((70, 160000), (75, 180000), (78, 220000)))
     if session.active and level > session.level:
         notify(level)
     session.level = max(level, session.level)

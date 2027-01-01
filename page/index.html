@@ -14,7 +14,7 @@
       <div class="hero-main">
         <div class="title-row">
           <h1>百轮守护</h1>
-          <span class="version-badge">v1.5.6</span>
+          <span class="version-badge">v1.5.7</span>
           <span id="status-pill" class="pill pill-on">已启用</span>
           <span id="autosave-badge" class="autosave-badge" aria-live="polite">更改自动保存</span>
         </div>
@@ -34,7 +34,7 @@
         <span id="health-time">等待本机请求</span>
       </div>
       <div class="health-grid">
-        <div>模型轮次<strong id="health-turns">—</strong><progress id="turn-meter" value="0" max="100"></progress></div>
+        <div>模型轮次估算<strong id="health-turns">—</strong><progress id="turn-meter" aria-label="距 78 轮交接预警的进度" value="0" max="78"></progress></div>
         <div>上下文估算<strong id="health-tokens">—</strong><progress id="token-meter" value="0" max="250000"></progress></div>
         <div>网关观察请求<strong id="health-calls">—</strong></div>
         <div>待返回工具<strong id="health-pending">—</strong></div>
@@ -167,15 +167,15 @@
           <p class="hint" id="pirten-auto-status" aria-live="polite"></p>
           <label class="check-item"><input type="checkbox" id="pirten-desktop">交接时打开 Codex 桌面新对话（macOS）</label>
           <label class="check-item"><input type="checkbox" id="pirten-desktop-auto">全自动：直接执行并打开同一会话，无需点发送</label>
-          <p class="hint">仅开启桌面新对话时预填草稿。全自动模式下，达到 100 轮后会核对工具结果并新建会话继续。遇到 HTTP 429 限流会等待后重试。无需重复发送。关闭桌面选项则仅后台执行。</p>
+          <p class="hint">全自动模式收到 Pirten 会话到限错误后，会核对工具结果和项目进度，符合条件时自动新建会话继续。HTTP 429 限流会等待后重试。仅开启桌面新对话时预填草稿，关闭桌面选项则在后台执行。</p>
           <p class="hint">后台 CLI 使用工作区写权限。缺少交接规则时，插件会通过 Bash 补充项目 AGENTS.md。</p>
         </div>
         <div class="pirten-guide-title">合规声明与官方交接说明</div>
         <p class="hint">
-          插件对 <code>pirten</code> <strong>不折叠历史、不改写会话标识、不注入提醒，也不直接读写本地文件</strong>，因此单会话累计 100 次调用上限不会在网关侧强行绕过；达到 70 轮 / 160K 提醒点、78 轮 / 180K 交接点或 90 轮 / 220K 高风险点时，中间件仅在 <code>magpie log</code> 输出只读预警。若旧版曾执行过 <code>sync-headers</code>，请在终端运行一次 <code>./ctl.sh clear-headers pirten</code> 清理。
+          Pirten 按历史助手轮数计算上限，工具调用也可能计入。面板显示本地估算。网关保留原始会话标识和历史，在 70 轮 / 160K、75 轮 / 180K、78 轮 / 220K 分级提醒。若旧版曾执行过 <code>sync-headers</code>，请在终端运行一次 <code>./ctl.sh clear-headers pirten</code> 清理。
         </p>
         <p class="hint">
-          按 Pirten 交接规则，助手应在 78~80 轮或 180K~200K tokens 时写入 <code>HANDOFF.md</code> 并正常结束。若监听期间原会话因 100 次上限中断，自动执行模式会核对同项目任务和工具状态，符合条件时用简短用户任务记录启动一次新会话。信息不足时请查看面板并手动核对。启用上方自动续跑后请保持 Magpie 运行。下方配置命令仅供手动安装规则，含 Codex 全局审批设置。
+          建议助手在 75 轮左右写好 <code>HANDOFF.md</code>。监听器同时识别 80 轮和旧版 100 次调用上限提示。原会话保留报错，续接进度在新会话显示。请保持 Magpie 运行。下方命令用于手动安装交接规则，含 Codex 全局审批设置。
         </p>
         <div class="pirten-guide-actions">
           <button type="button" id="copy-pirten-setup-btn" class="btn-secondary btn-compact">复制官方交接配置命令</button>

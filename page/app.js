@@ -591,8 +591,8 @@ async function copyTextWithFeedback(text, okLabel, statusId = "pirten-copy-statu
 
 function healthLevel(turns, tokens, calls) {
   const count = Math.max(turns, calls)
-  if (count >= 90 || tokens >= 220000) return 3
-  if (count >= 78 || tokens >= 180000) return 2
+  if (count >= 78 || tokens >= 220000) return 3
+  if (count >= 75 || tokens >= 180000) return 2
   if (count >= 70 || tokens >= 160000) return 1
   return 0
 }
@@ -620,7 +620,7 @@ function renderHealth() {
   const available = observed > 0 && turns >= 0 && tokens >= 0
   field("heading").closest("section").dataset.level = level
   field("time").textContent = available ? "最近请求 · " + new Date(observed).toLocaleString() : "等待本机请求"
-  field("turns").textContent = available ? turns + " / 100" : "—"
+  field("turns").textContent = available ? turns + " 轮" : "—"
   field("tokens").textContent = available ? (tokens / 1000).toFixed(1) + "K / 250K" : "—"
   field("calls").textContent = available && calls >= 0 ? calls : "—"
   field("pending").textContent = available && read("pending") >= 0 ? read("pending") : "—"

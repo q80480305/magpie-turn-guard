@@ -121,7 +121,10 @@ async function exerciseWatcher(t, interrupt) {
     assert.equal(logs.filter(line => line.includes('已开始监听')).length, interrupt ? 2 : 1)
     assert.equal(logs.filter(line => line.includes('监听退出')).length, interrupt ? 1 : 0)
     if (!logs.join('').includes('未找到 bash')) {
-      assert.match(readFileSync(join(project, 'AGENTS.md'), 'utf8'), /magpie-turn-guard:pirten-handoff:start/)
+      const rules = readFileSync(join(project, 'AGENTS.md'), 'utf8')
+      assert.match(rules, /magpie-turn-guard:pirten-handoff:start/)
+      assert.match(rules, /75 轮开始交接/)
+      assert.doesNotMatch(rules, /避开 100 次调用上限/)
     }
     assert.match(status(), /--guard-ready:1;/)
     assert.match(status(), /--guard-result:1;/)
@@ -197,7 +200,7 @@ test('health thresholds use the most urgent signal', () => {
   const source = readFileSync(new URL('./page/app.js', import.meta.url), 'utf8')
   const level = runInNewContext(source.replace(/\ninit\(\)\s*$/, '\nhealthLevel'))
   assert.equal(level(69, 159999, -1), 0)
-  for (const [turns, tokens, expected] of [[70, 160000, 1], [78, 180000, 2], [90, 220000, 3]]) {
+  for (const [turns, tokens, expected] of [[70, 160000, 1], [75, 180000, 2], [78, 220000, 3]]) {
     assert.equal(level(turns, 0, 0), expected)
     assert.equal(level(0, tokens, 0), expected)
     assert.equal(level(0, 0, turns), expected)
@@ -223,8 +226,12 @@ test('health panel reports 429 retries, exhaustion and pending tools independent
   render()
   assert.match(fields['health-result'].textContent, /429 限流，正在退避自动重试/)
   assert.equal(fields['health-resume'].dataset.review, 'true')
+  values['--guard-observed'] = String(Date.now())
+  values['--guard-turns'] = '90'
+  values['--guard-tokens'] = '127000'
   values['--guard-result'] = '15'
   render()
+  assert.equal(fields['health-turns'].textContent, '90 轮')
   assert.match(fields['health-result'].textContent, /持续 429 限流超限/)
   values['--guard-result'] = '10'
   render()

@@ -12,6 +12,10 @@ from unittest.mock import Mock, call, patch
 
 
 runner = runpy.run_path(str(Path(__file__).with_name("pirten-auto.py")))
+PIRTEN_TURN_LIMIT = (
+    'Pirten 开发者计划: 当前会话已达 80 轮上限，请新开会话继续。上限按历史助手轮数计算，'
+    '工具调用也可能增加轮数。本次请求不计分，已有记录仍按会话质量判定。 (HTTP 400, invalid_request_error)'
+)
 
 
 def setUpModule():
@@ -441,6 +445,74 @@ class LimitRecoveryTests(unittest.TestCase):
         self.assertTrue(session.limited)
         self.records.append(end)
         self.assertEqual(self.read().calls, 100)
+
+    def test_wrapped_80_turn_failure_continues_once_with_different_local_usage_count(self):
+        # The previous exec thread completed, then a new user turn hit the upstream limit.
+        original = self.read().recovery()[1]
+        self.records[0]['payload']['source'] = 'exec'
+        self.records[3]['payload']['content'] = original
+        self.records = self.records[:6]  # Through the completed tool call.
+        self.add('event_msg', type='token_count')
+        self.add('event_msg', type='task_complete', turn_id='a', last_agent_message='验证完成')
+        self.add('event_msg', type='task_started', turn_id='b')
+        self.add('turn_context', model='pirten/demo', cwd=str(self.project), turn_id='b', effort='persistent')
+        self.add('response_item', type='message', role='user', content='再检查桌面布局')
+        for _ in range(89):
+            self.add('event_msg', type='token_count')
+        self.assertFalse(self.read().limited)
+        error = {'message': json.dumps({'error': {'type': 'invalid_request_error', 'message': PIRTEN_TURN_LIMIT}}),
+                 'codex_error_info': 'other'}
+        self.add('event_msg', type='task_complete', turn_id='b', error=error)
+        session = self.read()
+        self.assertTrue(session.limited)
+        self.assertFalse(session.rate_limited)
+        self.assertEqual(session.calls, 90)
+        (self.root / 'config.toml').write_text(
+            f'[projects.{json.dumps(str(self.project))}]\ntrust_level = "trusted"\n', encoding='utf-8')
+        launch = Mock()
+        for _ in range(2):
+            polls = iter([False, False, True])
+            with patch.dict(runner['watch'].__globals__, launch=launch,
+                            watch_stdin=lambda: lambda timeout: next(polls) if timeout else False), \
+                    patch('shutil.which', return_value=None):
+                runner['watch'](self.project, self.root, 'mock', managed=True, show=True,
+                                watch_since_ms=int((self.now - 20) * 1000))
+        launch.assert_called_once()
+        self.assertTrue(launch.call_args.kwargs['show'])
+        self.assertEqual(launch.call_args.args[2:], ('magpie', 'pirten/demo', 'persistent'))
+        self.assertEqual(launch.call_args.kwargs['recovery'],
+                         runner['recovery_prompt'](90, ['继续验证手机页面', '再检查桌面布局']))
+
+    def test_local_warnings_leave_time_to_finish_before_80_turns(self):
+        self.records.pop()
+        session = self.read()
+        with patch.dict(runner['progress'].__globals__, notify=Mock()) as scope:
+            for count, level in ((69, 0), (70, 1), (74, 1), (75, 2), (77, 2), (78, 3), (80, 3)):
+                session.calls = count
+                runner['progress'](session)
+                self.assertEqual(session.level, level)
+            self.assertEqual(scope['notify'].call_args_list, [call(1), call(2), call(3)])
+        self.assertFalse(session.limited)
+
+    def test_session_limit_is_specific_to_a_reported_turn_or_call_cap(self):
+        for message in (PIRTEN_TURN_LIMIT, 'Pirten 本会话已达到 60 轮限制',
+                        'Pirten 本会话累计调用次数已超过80次上限', 'Pirten 当前会话已达 100 轮上限'):
+            self.assertTrue(runner['limit_error']({'message': message}), message)
+            self.assertFalse(runner['rate_limit_error']({'message': message}), message)
+        for message in ('Pirten 当前会话接近 80 轮上限', 'Pirten 当前会话已达 80K tokens 上限',
+                        'Pirten 每分钟请求已达 80 次上限 (HTTP 429)', 'Pirten 当前会话已达 0 轮上限',
+                        '当前会话已达 80 轮上限', 'Pirten 上限为 80 轮 (HTTP 400, invalid_request_error)'):
+            self.assertFalse(runner['limit_error']({'message': message}), message)
+
+    def test_cli_reports_80_turn_limit_instead_of_generic_failure_or_429(self):
+        for event in ({'type': 'error', 'message': PIRTEN_TURN_LIMIT},
+                      {'type': 'turn.failed', 'error': {'message': PIRTEN_TURN_LIMIT}}):
+            with patch('subprocess.Popen') as spawn:
+                process = spawn.return_value.__enter__.return_value
+                process.stdout = [json.dumps(event)]
+                process.wait.return_value = 1
+                with self.assertRaises(runner['SessionLimit']):
+                    runner['launch']('codex', self.project, 'magpie', 'pirten/demo', managed=True)
 
     def test_stop_sensitive_missing_output_and_unrelated_errors(self):
         for text in ('停止当前操作', '密码需要确认', 'https://example.org'):

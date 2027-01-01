@@ -1067,8 +1067,8 @@ function redactPirtenBody(body, logEnabled) {
   return result
 }
 
-const PIRTEN_HANDOFF_WARN_TURNS = 78
-const PIRTEN_HANDOFF_CRITICAL_TURNS = 90
+const PIRTEN_HANDOFF_WARN_TURNS = 75
+const PIRTEN_HANDOFF_CRITICAL_TURNS = 78
 const PIRTEN_HANDOFF_WARN_TOKENS = 180000
 const PIRTEN_HANDOFF_CRITICAL_TOKENS = 220000
 // Pirten's read-only estimate is calibrated separately from folding budgets.
@@ -1118,11 +1118,11 @@ function logPirtenHandoffReminder(body, protocol, opts) {
   const approxK = Math.round(estTokens / 1000)
   if (turnCount >= PIRTEN_HANDOFF_CRITICAL_TURNS || estTokens >= PIRTEN_HANDOFF_CRITICAL_TOKENS) {
     console.log(
-      `[magpie-turn-guard] pirten CRITICAL: ${turnCount} turns / ~${approxK}K tokens — nearing 100-call / 250K cap; write HANDOFF.md and open a new session immediately (https://free.pirten.com/handoff)`
+      `[magpie-turn-guard] pirten CRITICAL: ${turnCount} turns / ~${approxK}K tokens — nearing the session limit, finish HANDOFF.md now (https://free.pirten.com/handoff)`
     )
   } else if (turnCount >= PIRTEN_HANDOFF_WARN_TURNS || estTokens >= PIRTEN_HANDOFF_WARN_TOKENS) {
     console.log(
-      `[magpie-turn-guard] pirten handoff point: ${turnCount} turns / ~${approxK}K tokens — reached official 78~80 turns / 180K~200K handoff threshold; write HANDOFF.md and open a new session (https://free.pirten.com/handoff)`
+      `[magpie-turn-guard] pirten handoff point: ${turnCount} turns / ~${approxK}K tokens — write HANDOFF.md before the session limit (https://free.pirten.com/handoff)`
     )
   } else if (turnCount >= 70 || estTokens >= 160000) {
     console.log("[magpie-turn-guard] pirten prepare: " + turnCount + " turns / ~" + approxK + "K tokens，建议整理进度")

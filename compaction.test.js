@@ -205,27 +205,27 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
       protocol: "responses",
       options: { providers: ["pirten"], pirtenGuardEnabled: true, pirtenOutputLimitEnabled: false, logCompactions: true },
     }
-    // Below 78 turns and below 180K tokens -> no warning
+    // Below 70 turns and below 160K tokens -> no warning
     assert.equal(onProvider({ input: history(40) }, logCtx), undefined)
     assert.equal(logged.length, 0)
 
-    // At 78 turns -> official handoff point reminder, zero mutation
-    const body78 = {
+    // At 75 turns -> early handoff reminder, zero mutation
+    const body75 = {
       prompt_cache_key: "pirten-stay-same",
       client_metadata: { session_id: "pirten-stay-same" },
-      input: [...history(78), { role: "user", content: "PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG" }],
+      input: [...history(75), { role: "user", content: "PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG" }],
     }
-    const snap78 = structuredClone(body78)
-    assert.equal(onProvider(body78, logCtx), undefined)
-    assert.deepEqual(body78, snap78)
+    const snap75 = structuredClone(body75)
+    assert.equal(onProvider(body75, logCtx), undefined)
+    assert.deepEqual(body75, snap75)
     assert.equal(logged.length, 1)
-    assert.match(logged[0], /\[magpie-turn-guard\] pirten handoff point: 78 turns/)
+    assert.match(logged[0], /\[magpie-turn-guard\] pirten handoff point: 75 turns/)
     assert.ok(!logged[0].includes("PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG"))
 
-    // At 90 turns -> CRITICAL warning, still zero mutation
-    assert.equal(onProvider({ input: history(90) }, logCtx), undefined)
+    // At 78 turns -> CRITICAL warning, still zero mutation
+    assert.equal(onProvider({ input: history(78) }, logCtx), undefined)
     assert.equal(logged.length, 2)
-    assert.match(logged[1], /\[magpie-turn-guard\] pirten CRITICAL: 90 turns/)
+    assert.match(logged[1], /\[magpie-turn-guard\] pirten CRITICAL: 78 turns/)
 
     // Reasoning encrypted_content should not false-trigger 180K token warning
     const encryptedBody = {
