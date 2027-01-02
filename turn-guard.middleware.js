@@ -1101,7 +1101,8 @@ export function sessionMetrics(body, ctx) {
       (ctx.protocol && ctx.protocol !== "responses") || /\/compact\/?$/.test(ctx.path || "")) return
   const model = body.model || ctx.model
   if (typeof model !== "string" || !model.includes("/")) return
-  const id = model.split("/")[0].toLowerCase()
+  const rawId = model.split("/")[0].toLowerCase()
+  const id = rawId === "priten" ? "pirten" : rawId
   const opts = resolveOptions(ctx.options)
   if (!opts.pirtenGuardEnabled || !isPirten(id, opts) || !matchesProvider({ provider: { id } }, opts)) return
   const pending = new Set()
@@ -1171,7 +1172,7 @@ function rightsSource(item) {
 }
 
 function isPirten(id, opts) {
-  return id === "pirten" || opts.pirtenAliases.includes(id)
+  return id === "pirten" || id === "priten" || opts.pirtenAliases.includes(id)
 }
 
 export function onRequest(body, ctx) {
@@ -1180,7 +1181,8 @@ export function onRequest(body, ctx) {
   const opts = resolveOptions(ctx.options)
   const slash = body.model.indexOf("/")
   if (slash < 1) return
-  const id = body.model.slice(0, slash).toLowerCase()
+  const rawId = body.model.slice(0, slash).toLowerCase()
+  const id = rawId === "priten" ? "pirten" : rawId
   if (!isPirten(id, opts) || !opts.pirtenGuardEnabled || !matchesProvider({ provider: { id } }, opts)) return
   let advisory = ""
   for (const field of ["input", "messages", "instructions", "system"]) {
