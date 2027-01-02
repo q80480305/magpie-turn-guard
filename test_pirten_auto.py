@@ -429,10 +429,6 @@ class LimitRecoveryTests(unittest.TestCase):
 
     def test_usage_rebuild_partial_write_and_preemptive_notification(self):
         end = self.records.pop()
-        # Extend the legacy 100-call rollout to the current cap.
-        for _ in range(40):
-            self.add('event_msg', type='token_count')
-        end['payload']['error']['message'] = 'Pirten 本会话累计调用已达 140 次上限'
         session = self.read()
         with patch.dict(runner['progress'].__globals__, notify=Mock()) as scope:
             runner['progress'](session)
@@ -445,10 +441,10 @@ class LimitRecoveryTests(unittest.TestCase):
         with self.file.open('ab') as stream:
             stream.write(b'\n')
         session.read()
-        self.assertEqual(session.calls, 140)
+        self.assertEqual(session.calls, 100)
         self.assertTrue(session.limited)
         self.records.append(end)
-        self.assertEqual(self.read().calls, 140)
+        self.assertEqual(self.read().calls, 100)
 
     def test_wrapped_80_turn_failure_continues_once_with_different_local_usage_count(self):
         # The previous exec thread completed, then a new user turn hit the upstream limit.
@@ -490,8 +486,8 @@ class LimitRecoveryTests(unittest.TestCase):
     def test_local_turn_and_call_warnings_do_not_create_a_terminal_limit(self):
         self.records.pop()
         for model, field, warn, urgent, cap in (
-                ('pirten/gpt-5', 'assistant_turns', 111, 117, 130),
-                ('pirten/gpt-5', 'calls', 119, 126, 140),
+                ('pirten/gpt-5', 'assistant_turns', 85, 90, 100),
+                ('pirten/gpt-5', 'calls', 85, 90, 100),
                 ('gemini', 'assistant_turns', 119, 126, 140),
                 ('gemini', 'calls', 119, 126, 140)):
             with self.subTest(model=model, field=field), patch('builtins.print'), \
@@ -499,7 +495,7 @@ class LimitRecoveryTests(unittest.TestCase):
                 session = self.read()
                 session.model = model
                 session.calls = 0
-                for count, level in ((70, 0), (100, 0), (warn - 1, 0), (warn, 2),
+                for count, level in ((70, 0), (warn - 1, 0), (warn, 2),
                                      (urgent - 1, 2), (urgent, 3), (cap, 3)):
                     setattr(session, field, count)
                     runner['progress'](session)
@@ -509,7 +505,7 @@ class LimitRecoveryTests(unittest.TestCase):
 
     def test_model_turns_warn_independently_of_usage_events_and_parallel_tools(self):
         self.records = self.records[:4]  # One Codex task with no token_count events.
-        for i in range(110):
+        for i in range(84):
             self.add('response_item', type='reasoning')
             self.add('response_item', type='message', role='assistant')
             for tool in ('a', 'b'):
@@ -517,7 +513,7 @@ class LimitRecoveryTests(unittest.TestCase):
             for tool in ('a', 'b'):
                 self.add('response_item', type='function_call_output', call_id=f'{tool}{i}')
         session = self.read()
-        self.assertEqual((session.turns, session.assistant_turns, session.calls), (1, 110, 0))
+        self.assertEqual((session.turns, session.assistant_turns, session.calls), (1, 84, 0))
         with patch.dict(runner['progress'].__globals__, notify=Mock()) as scope, patch('builtins.print') as log:
             runner['progress'](session)
             scope['notify'].assert_not_called()
@@ -526,18 +522,18 @@ class LimitRecoveryTests(unittest.TestCase):
             runner['progress'](session)
             self.assertGreater(session.metrics_at, 0)
             self.assertEqual(session.observed, 0)
-            log.assert_called_with('PIRTEN_COUNT', int(session.metrics_at * 1000), 0, 0, 0, 400000, 111, flush=True)
+            log.assert_called_with('PIRTEN_COUNT', int(session.metrics_at * 1000), 0, 0, 0, 250000, 85, flush=True)
             self.add('event_msg', type='token_count')
             session.consume(self.records[-1])
             runner['progress'](session)
             scope['notify'].assert_called_once_with(2)
-            self.assertEqual((session.assistant_turns, session.calls), (111, 1))
+            self.assertEqual((session.assistant_turns, session.calls), (85, 1))
             self.assertFalse(session.limited)
 
     def test_input_warnings_follow_the_model_and_publish_its_numeric_limit(self):
         self.records.pop()
         for model, limit, prepare, warn, urgent in (
-                ('pirten/gpt-5', 400000, 256000, 340000, 352000),
+                ('pirten/gpt-5', 250000, 160000, 212500, 220000),
                 ('pirten/Gemini-3-pro', 1000000, 640000, 850000, 880000),
                 ('gemini', 1000000, 640000, 850000, 880000)):
             session = self.read()
@@ -563,6 +559,7 @@ class LimitRecoveryTests(unittest.TestCase):
             self.assertTrue(runner['limit_error']({'message': message}), message)
             self.assertFalse(runner['rate_limit_error']({'message': message}), message)
         for message in ('Pirten 当前会话已达 70 轮交接预警', 'Pirten 本会话累计调用已达 70 次预警，100 次上限',
+                        'Pirten GPT 当前会话已达 85 轮交接预警', 'Pirten 本会话累计调用已达 85 次预警，100 次上限',
                         'Pirten GPT 当前会话已达 111 轮交接预警', 'Pirten Gemini 当前会话已达 119 轮预警',
                         'Pirten 本会话累计调用已达 119 次预警，140 次上限',
                         'Pirten 当前会话接近 100 轮上限', 'Pirten 当前会话已达 80K tokens 上限',
