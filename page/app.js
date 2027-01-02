@@ -591,9 +591,10 @@ async function copyTextWithFeedback(text, okLabel, statusId = "pirten-copy-statu
 
 function healthLevel(turns, tokens, calls) {
   const count = Math.max(turns, calls)
-  if (count >= 78 || tokens >= 220000) return 3
-  if (count >= 75 || tokens >= 180000) return 2
-  if (count >= 70 || tokens >= 160000) return 1
+  // Pirten 最新守则三档：95/170K 整理、105/190K 写 HANDOFF、111/212K 临界（上限 85% 交接点）
+  if (count >= 111 || tokens >= 212000) return 3
+  if (count >= 105 || tokens >= 190000) return 2
+  if (count >= 95 || tokens >= 170000) return 1
   return 0
 }
 

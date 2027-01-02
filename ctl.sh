@@ -55,7 +55,7 @@ usage() {
   ./ctl.sh clear-headers [供应商ID...]
                                  清理旧版写入的 8 个会话轮换请求头模板（省略供应商 ID 时自动清理所有残留）
   ./ctl.sh pirten-handoff [--fix-config] [--claude] [--project [目录]] [--check] [--remove]
-                                 安装/检查 Pirten 使用规则与 75~78 轮 HANDOFF.md 自动交接规则（零请求改写）
+                                 安装/检查 Pirten 使用规则与 111 轮（上限 85%）HANDOFF.md 自动交接规则（零请求改写）
   ./ctl.sh pack [输出路径.zip]    打包生成干净无隐私残留的离线分享压缩包 (.zip)
   ./ctl.sh uninstall [--purge]   卸载插件并自动清理全部配置与缓存残留；
                                  加 --purge 会连同当前插件源码目录一并彻底删除
@@ -129,33 +129,33 @@ START = "<!-- magpie-turn-guard:pirten-handoff:start -->"
 END = "<!-- magpie-turn-guard:pirten-handoff:end -->"
 
 CODEX_BLOCK = f"""{START}
-# Pirten 高通过率与多 Agent 避坑规则 + 75~78 轮自动交接规则（https://free.pirten.com/handoff）
+# Pirten 高通过率与多 Agent 避坑规则 + 111 轮（上限 85%）自动交接规则（https://free.pirten.com/handoff）
 
 > **适用范围**：仅当当前会话使用 Pirten 供应商（例如模型为 `pirten/*` 或连接 `free.pirten.com` / `api.pirten.com`）时严格执行以下规则；使用其他供应商（如 OpenMinds、OmniAi 等）时忽略本段规则。
 
 ## 高通过率与多 Agent 避坑硬规则（6 条）
 
-1. **在同一会话里完成开发和验证**。每个独立会话都要完成真实的端到端编程任务，从改代码到跑测试。至少 2 轮用户对话，助手回复和工具调用合计至少 15 轮。单轮问答、只查一行或不用工具的短活并入主会话，不要单独开会话或刻意凑轮数。
+1. **在同一会话里完成开发和验证**。每个独立会话都要完成真实的端到端编程任务，从改代码到跑测试。至少 2 轮用户交互、至少 15 轮有效助手消息，并有实际工具调用及配对结果。历史助手轮数 75~130 轮为加分区，无需凑轮数。单轮问答、只查一行或不用工具的短活留在主会话，不要单独开会话。
 2. **多 Agent 不重复派发**。并行时，每个会话负责独立的模块或子任务，范围互不重叠。不要把同一道题或完全相同的提示词发到多个会话反复跑。重复任务不计入通过奖励。
 3. **不压缩上下文，不中途换模型**。关闭客户端的自动压缩，也不要手动压缩（`/compact`）。同一会话不要切到非本站模型继续开发。
-4. **用官方编程客户端接入**。支持 Responses 的客户端请用 `/v1/responses`。新版 Codex 用户请在 `~/.codex/config.toml` 顶层设置 `approvals_reviewer = "user"`，改由用户审批，停用本站未开放的自动审批模型 `codex-auto-review`。
+4. **用官方编程客户端接入，自动续接单次失败即停止**。支持 Responses 的客户端请用 `/v1/responses`，避免循环创建短会话拉低通过率。新版 Codex 用户请在 `~/.codex/config.toml` 顶层设置 `approvals_reviewer = "user"`，改由用户审批，停用本站未开放的自动审批模型 `codex-auto-review`。
 5. **保护密钥、凭据和私有代码**。提示词、命令行输出、日志、单元测试和交接文件中严禁出现真实 API Key、Token、PEM 私钥、个人敏感信息、公司私仓代码或公司和客户的保密资料。建议用隔离启动脚本（https://free.pirten.com/isolation），只开放当前项目目录。
-6. **提前交接，别误点撤回**。接近 75~78 轮或上下文接近 180K~200K tokens 时，按下方流程写好 `HANDOFF.md`，为 80 轮上限预留交接时间。在「我的质量」页，撤回标有「不重复计奖」的合格会话不影响通过率；撤回其他已通过或待定的会话会记为未通过，拉低通过率。
+6. **提前交接，别误点撤回**。调用次数、历史助手轮数或输入上下文达到各自上限的 85% 时（GPT 111 轮），按下方流程写好 `HANDOFF.md` 再开新会话；建议 105 轮左右开始准备。在「我的质量」页，撤回标有「不重复计奖」的合格会话不影响通过率；撤回其他已通过或待定的会话会记为未通过，拉低通过率。
 
 ## Pirten 本地授权预检（插件补充）
 
 仅处理有权提交并授权商业训练及转许可的个人非涉密项目。执行命令前先检查来源及预计输出范围；查询部署状态优先只输出状态码、版本和验证结论，不返回网页正文。不要将第三方依赖源码、外部素材、课程原文或长日志带入工具输出和交接文件。交接只保留自写进度摘要和必要验证结果。授权不明确时停下确认，不删除版权声明、不伪造授权。详见 https://free.pirten.com/contribute 。
 
-## 75~78 轮自动交接硬规则
+## 111 轮（上限 85%）自动交接硬规则
 
-Pirten 按历史助手轮数计算上限，工具调用也可能增加轮数。插件建议在约 75 轮开始交接，尽量在 78 轮前完成。
+Pirten 按历史助手轮数计算上限，工具调用也可能增加轮数。历史助手轮数 75~130 轮为加分区、无需凑轮数；插件建议约 95 轮整理进度、105 轮开始写交接，111 轮（上限 85%）前完成交接。调用次数或输入上下文先达到上限 85% 时同样交接。
 
 1. **主动计数与预警**：
    - 在连续开发与工具调用过程中，持续关注当前会话累计工具/助手轮次与上下文体积。
    - 正常阶段专注于端到端代码修改、命令验证与排查，无需提前打断任务。
 2. **触发交接时机（满足任一条件即执行）**：
-   - 当前会话助手/工具轮次达到 **75 轮**；
-   - 或自估当前上下文输入已接近 **180K~200K tokens**（长日志、大文件较多时提前触发）。
+   - 当前会话助手/工具轮次达到 **105 轮**（111 轮为上限 85% 交接点）；
+   - 或调用次数/自估输入上下文达到各自上限的 **85%**（上下文约 **190K~212K tokens**，长日志、大文件较多时提前触发）。
 3. **交接动作（写入 `HANDOFF.md` 后停下）**：
    - 立刻将当前进行中的最小改动收尾到可编译/可定位状态，不要在临近上限时开启新的大重构。
    - 在项目根目录创建或覆盖写入 `HANDOFF.md`（严禁包含任何真实密钥、Token、密码或个人隐私），必须包含以下 5 节：
@@ -176,8 +176,8 @@ SKILL_CONTENT = f"""---
 name: session-handoff
 description: >
   在 Pirten（free.pirten.com / api.pirten.com / pirten/*）开始编程任务或给多个 Agent 分工时，
-  执行 Pirten 使用规则和插件的 75~78 轮自动交接规则。
-  当编程会话接近 75~78 轮或上下文接近 180K~200K tokens 时，自动整理项目进度与下一步指令写入 HANDOFF.md，
+  执行 Pirten 使用规则和插件的 111 轮（上限 85%）自动交接规则。
+  当编程会话接近 105~111 轮或上下文接近 190K~212K tokens 时，自动整理项目进度与下一步指令写入 HANDOFF.md，
   并提示交接状态，为会话上限预留时间。
 ---
 
@@ -210,7 +210,7 @@ def has_handoff_rule(path):
             text = f.read()
     except Exception:
         return False
-    return START in text or ("HANDOFF.md" in text and ("78~80" in text or "75~78" in text))
+    return START in text or ("HANDOFF.md" in text and ("111 轮" in text or "78~80" in text or "75~78" in text))
 
 def upsert_block(path, block):
     existing = ""
@@ -221,7 +221,7 @@ def upsert_block(path, block):
     if pattern.search(existing):
         updated = pattern.sub(block, existing, count=1)
         action = "已更新"
-    elif "HANDOFF.md" in existing and ("78~80" in existing or "75~78" in existing):
+    elif "HANDOFF.md" in existing and ("111 轮" in existing or "78~80" in existing or "75~78" in existing):
         print(f"✓ 跳过 {path}（检测到已手工配置 HANDOFF.md 交接规则，未覆盖）")
         return
     else:
@@ -655,7 +655,7 @@ if pirten_selected:
             return False
         try:
             txt = open(path, "r", encoding="utf-8", errors="replace").read()
-            return "magpie-turn-guard:pirten-handoff:start" in txt or ("HANDOFF.md" in txt and ("78~80" in txt or "75~78" in txt))
+            return "magpie-turn-guard:pirten-handoff:start" in txt or ("HANDOFF.md" in txt and ("111 轮" in txt or "78~80" in txt or "75~78" in txt))
         except Exception:
             return False
     has_agents = _has_rule(agents_path)

@@ -205,29 +205,29 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
       protocol: "responses",
       options: { providers: ["pirten"], pirtenGuardEnabled: true, pirtenOutputLimitEnabled: false, logCompactions: true },
     }
-    // Below 70 turns and below 160K tokens -> no warning
+    // Below 95 turns and below 170K tokens -> no warning
     assert.equal(onProvider({ input: history(40) }, logCtx), undefined)
     assert.equal(logged.length, 0)
 
-    // At 75 turns -> early handoff reminder, zero mutation
+    // At 105 turns -> handoff reminder, zero mutation
     const body75 = {
       prompt_cache_key: "pirten-stay-same",
       client_metadata: { session_id: "pirten-stay-same" },
-      input: [...history(75), { role: "user", content: "PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG" }],
+      input: [...history(105), { role: "user", content: "PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG" }],
     }
     const snap75 = structuredClone(body75)
     assert.equal(onProvider(body75, logCtx), undefined)
     assert.deepEqual(body75, snap75)
     assert.equal(logged.length, 1)
-    assert.match(logged[0], /\[magpie-turn-guard\] pirten handoff point: 75 turns/)
+    assert.match(logged[0], /\[magpie-turn-guard\] pirten handoff point: 105 turns/)
     assert.ok(!logged[0].includes("PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG"))
 
-    // At 78 turns -> CRITICAL warning, still zero mutation
-    assert.equal(onProvider({ input: history(78) }, logCtx), undefined)
+    // At 111 turns (85% of the cap) -> CRITICAL warning, still zero mutation
+    assert.equal(onProvider({ input: history(111) }, logCtx), undefined)
     assert.equal(logged.length, 2)
-    assert.match(logged[1], /\[magpie-turn-guard\] pirten CRITICAL: 78 turns/)
+    assert.match(logged[1], /\[magpie-turn-guard\] pirten CRITICAL: 111 turns/)
 
-    // Reasoning encrypted_content should not false-trigger 180K token warning
+    // Reasoning encrypted_content should not false-trigger 190K token warning
     const encryptedBody = {
       input: [
         { role: "user", content: "hi" },
@@ -252,7 +252,7 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     assert.match(logged[2], /~190K tokens/)
     assert.equal(Math.round(sessionMetrics(largeTextBody, logCtx).tokens / 1000), 190)
 
-    // ~220K ASCII tokens -> CRITICAL
+    // ~220K ASCII tokens -> CRITICAL (above the 212K / 85% point)
     const criticalTextBody = {
       input: [
         { role: "user", content: "x".repeat(880000) },
@@ -330,7 +330,7 @@ test('structured errors produce one safe hint and never replay or rewrite output
   const logs = []
   t.mock.method(console, 'log', message => logs.push(message))
   const context = { ...ctx, state: {}, options: { ...ctx.options, logCompactions: true } }
-  onProvider({ input: history(70) }, context)
+  onProvider({ input: history(95) }, context)
   assert.match(logs.pop(), /prepare/)
   const error = { code: 'invalid_vault_reference', message: 'private' }
   assert.equal(onEvent({ type: 'response.output_text.delta', delta: error.message }, context), undefined)

@@ -28,6 +28,9 @@ UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 VALID_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 BACKOFF_SECONDS = (15, 30, 60, 120, 300, 600, 900)
 MAX_RETRY_WINDOW = 26 * 3600
+# Pirten 最新守则：自动续接单次失败即停止，避免循环创建短会话拉低通过率。
+# 429 自动重试最多 1 次；MAX_RETRY_WINDOW 仍用于旧记录扫描/恢复窗口，不再意味着可重试 26 小时。
+MAX_RETRY_ATTEMPTS = 1
 MAX_LOCK_FALLBACKS = 4
 STARTING_STALE_SECONDS = 15 * 60
 CLI_EXIT_GRACE_SECONDS = 30
@@ -779,7 +782,8 @@ def notify(level):
 
 def progress(session):
     level = sum(session.calls >= calls or session.tokens >= tokens for calls, tokens in
-                ((70, 160000), (75, 180000), (78, 220000)))
+                # 最新守则三档：95/170K 整理、105/190K 写 HANDOFF、111/212K 临界（上限 85% 交接点）
+                ((95, 170000), (105, 190000), (111, 212000)))
     if session.active and level > session.level:
         notify(level)
     session.level = max(level, session.level)
@@ -1483,6 +1487,13 @@ def schedule_rate_limit_retry(path, retry_path, history, current, project, candi
     else:
         attempts = (retry["attempts"] if retry else 0) + 1
         first_failed_at = retry["first_failed_at"] if retry else now
+    if attempts > MAX_RETRY_ATTEMPTS:
+        record_status(path, history, digest, "uncertain")
+        print("PIRTEN_RESULT 15", flush=True)
+        print("自动续接单次失败即停止：HTTP 429 自动重试已达上限（1 次），已停止自动重试，避免循环创建短会话，请稍后核对后手动继续。", flush=True)
+        if not managed:
+            raise SystemExit(1)
+        return None
     delay = retry_delay(attempts)
     next_retry_at = now + delay
     if now - first_failed_at >= MAX_RETRY_WINDOW or next_retry_at - first_failed_at > MAX_RETRY_WINDOW:

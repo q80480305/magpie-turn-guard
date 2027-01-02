@@ -1067,10 +1067,15 @@ function redactPirtenBody(body, logEnabled) {
   return result
 }
 
-const PIRTEN_HANDOFF_WARN_TURNS = 75
-const PIRTEN_HANDOFF_CRITICAL_TURNS = 78
-const PIRTEN_HANDOFF_WARN_TOKENS = 180000
-const PIRTEN_HANDOFF_CRITICAL_TOKENS = 220000
+// Pirten 最新高通过率守则：历史助手轮数 75~130 为加分区、无需凑轮数；
+// 调用次数、历史助手轮数或输入上下文达到各自上限 85% 时交接（GPT 111 轮）。
+// 三档：95 轮/170K 整理预警，105 轮/190K 写 HANDOFF，111 轮/212K 临界交接。
+const PIRTEN_HANDOFF_PREPARE_TURNS = 95
+const PIRTEN_HANDOFF_WARN_TURNS = 105
+const PIRTEN_HANDOFF_CRITICAL_TURNS = 111
+const PIRTEN_HANDOFF_PREPARE_TOKENS = 170000
+const PIRTEN_HANDOFF_WARN_TOKENS = 190000
+const PIRTEN_HANDOFF_CRITICAL_TOKENS = 212000
 // Pirten's read-only estimate is calibrated separately from folding budgets.
 const PIRTEN_ASCII_CHARS_PER_TOKEN = 4
 
@@ -1124,7 +1129,7 @@ function logPirtenHandoffReminder(body, protocol, opts) {
     console.log(
       `[magpie-turn-guard] pirten handoff point: ${turnCount} turns / ~${approxK}K tokens — write HANDOFF.md before the session limit (https://free.pirten.com/handoff)`
     )
-  } else if (turnCount >= 70 || estTokens >= 160000) {
+  } else if (turnCount >= PIRTEN_HANDOFF_PREPARE_TURNS || estTokens >= PIRTEN_HANDOFF_PREPARE_TOKENS) {
     console.log("[magpie-turn-guard] pirten prepare: " + turnCount + " turns / ~" + approxK + "K tokens，建议整理进度")
   }
 }

@@ -34,7 +34,7 @@
         <span id="health-time">等待本机请求</span>
       </div>
       <div class="health-grid">
-        <div>模型轮次估算<strong id="health-turns">—</strong><progress id="turn-meter" aria-label="距 78 轮交接预警的进度" value="0" max="78"></progress></div>
+        <div>模型轮次估算<strong id="health-turns">—</strong><progress id="turn-meter" aria-label="距 111 轮交接点（上限 85%）的进度" value="0" max="111"></progress></div>
         <div>上下文估算<strong id="health-tokens">—</strong><progress id="token-meter" value="0" max="250000"></progress></div>
         <div>网关观察请求<strong id="health-calls">—</strong></div>
         <div>待返回工具<strong id="health-pending">—</strong></div>
@@ -172,10 +172,10 @@
         </div>
         <div class="pirten-guide-title">合规声明与官方交接说明</div>
         <p class="hint">
-          Pirten 按历史助手轮数计算上限，工具调用也可能计入。面板显示本地估算。网关保留原始会话标识和历史，在 70 轮 / 160K、75 轮 / 180K、78 轮 / 220K 分级提醒。若旧版曾执行过 <code>sync-headers</code>，请在终端运行一次 <code>./ctl.sh clear-headers pirten</code> 清理。
+          Pirten 按历史助手轮数计算上限，工具调用也可能计入。面板显示本地估算。网关保留原始会话标识和历史，在 95 轮 / 170K、105 轮 / 190K、111 轮 / 212K 分级提醒（111 轮为上限 85% 交接点，75~130 轮为加分区、无需凑轮数）。若旧版曾执行过 <code>sync-headers</code>，请在终端运行一次 <code>./ctl.sh clear-headers pirten</code> 清理。
         </p>
         <p class="hint">
-          建议助手在 75 轮左右写好 <code>HANDOFF.md</code>。监听器可识别 80 轮上限，以及 95 次和旧版 100 次累计调用上限。原会话保留报错，续接进度在新会话显示。请保持 Magpie 运行。下方命令用于手动安装交接规则，含 Codex 全局审批设置。
+          建议助手在 105 轮左右写好 <code>HANDOFF.md</code>、111 轮前完成交接；自动续接单次失败即停止。监听器可识别旧版 80 轮上限，以及 95 次和旧版 100 次累计调用上限。原会话保留报错，续接进度在新会话显示。请保持 Magpie 运行。下方命令用于手动安装交接规则，含 Codex 全局审批设置。
         </p>
         <div class="pirten-guide-actions">
           <button type="button" id="copy-pirten-setup-btn" class="btn-secondary btn-compact">复制官方交接配置命令</button>

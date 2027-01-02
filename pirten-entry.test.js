@@ -123,7 +123,7 @@ async function exerciseWatcher(t, interrupt) {
     if (!logs.join('').includes('未找到 bash')) {
       const rules = readFileSync(join(project, 'AGENTS.md'), 'utf8')
       assert.match(rules, /magpie-turn-guard:pirten-handoff:start/)
-      assert.match(rules, /75 轮开始交接/)
+      assert.match(rules, /105 轮开始写交接/)
       assert.doesNotMatch(rules, /避开 100 次调用上限/)
     }
     assert.match(status(), /--guard-ready:1;/)
@@ -199,8 +199,8 @@ test('local hook separates sessions and publishes numeric counters only', async 
 test('health thresholds use the most urgent signal', () => {
   const source = readFileSync(new URL('./page/app.js', import.meta.url), 'utf8')
   const level = runInNewContext(source.replace(/\ninit\(\)\s*$/, '\nhealthLevel'))
-  assert.equal(level(69, 159999, -1), 0)
-  for (const [turns, tokens, expected] of [[70, 160000, 1], [75, 180000, 2], [78, 220000, 3]]) {
+  assert.equal(level(94, 169999, -1), 0)
+  for (const [turns, tokens, expected] of [[95, 170000, 1], [105, 190000, 2], [111, 212000, 3]]) {
     assert.equal(level(turns, 0, 0), expected)
     assert.equal(level(0, tokens, 0), expected)
     assert.equal(level(0, 0, turns), expected)

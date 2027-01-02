@@ -433,7 +433,7 @@ class LimitRecoveryTests(unittest.TestCase):
         with patch.dict(runner['progress'].__globals__, notify=Mock()) as scope:
             runner['progress'](session)
             runner['progress'](session)
-            scope['notify'].assert_called_once_with(3)
+            scope['notify'].assert_called_once_with(1)  # 100 calls: new tiers 95/105/111 -> level 1
         with self.file.open('ab') as stream:
             stream.write(json.dumps(end).encode())
         session.read()
@@ -483,11 +483,11 @@ class LimitRecoveryTests(unittest.TestCase):
         self.assertEqual(launch.call_args.kwargs['recovery'],
                          runner['recovery_prompt'](90, ['继续验证手机页面', '再检查桌面布局']))
 
-    def test_local_warnings_leave_time_to_finish_before_80_turns(self):
+    def test_local_warnings_leave_time_to_finish_before_111_turns(self):
         self.records.pop()
         session = self.read()
         with patch.dict(runner['progress'].__globals__, notify=Mock()) as scope:
-            for count, level in ((69, 0), (70, 1), (74, 1), (75, 2), (77, 2), (78, 3), (80, 3)):
+            for count, level in ((94, 0), (95, 1), (104, 1), (105, 2), (110, 2), (111, 3), (130, 3)):
                 session.calls = count
                 runner['progress'](session)
                 self.assertEqual(session.level, level)
@@ -1082,7 +1082,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 proc.wait.side_effect = lambda: (write_child_turn(True), 0)[1]
             return proc
 
-        # First watcher run: triggers limit -> attempt 1 hits 429 -> desktop appends metadata -> waits 15s -> attempt 2 hits 429 -> stops.
+        # First watcher run: triggers limit -> attempt 1 hits 429 -> waits 15s -> the single retry hits 429 -> stops (单次失败即停止).
         step = [0]
 
         def disconnect_first(timeout):
@@ -1120,41 +1120,9 @@ class RateLimitRetryTests(unittest.TestCase):
 
         state_path, retry_path = self.state_paths()
         history = json.loads(state_path.read_text(encoding='utf-8'))
-        retry_data = json.loads(retry_path.read_text(encoding='utf-8'))
-        self.assertEqual(list(history.values()), ['retrying'])
-        self.assertEqual(retry_data['attempts'], 2)
-        self.assertEqual(retry_data['thread_id'], self.thread_id)
-        self.assertFalse(retry_data['opened'])
-        self.assertNotIn('继续验证手机页面', retry_path.read_text(encoding='utf-8'))
-        self.assertGreaterEqual(retry_data['next_retry_at'] - (self.now + 16), 30)
-
-        # Second watcher run (simulated restart): waits until 30s backoff elapses, resumes same thread and completes.
-        step2 = [0]
-
-        def disconnect_second(timeout):
-            if timeout == 0:
-                return False
-            step2[0] += 1
-            if step2[0] == 1:
-                clock[0] = self.now + 30
-                return False
-            if step2[0] == 2:
-                clock[0] = self.now + 50
-                return False
-            return True
-
-        with patch('subprocess.Popen', side_effect=fake_popen), \
-                patch.dict(runner['watch'].__globals__, watch_stdin=lambda: disconnect_second,
-                           show_thread=Mock()) as scope, \
-                patch('shutil.which', return_value=None), \
-                patch('time.time', side_effect=lambda: clock[0]):
-            runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
-            scope['show_thread'].assert_called_once_with(self.thread_id)
-
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(calls[2][0][-2:], [self.thread_id, '-'])
+        # 最新守则单次失败即停止：第一次 429 后只自动重试 1 次，再次 429 即停止，不再循环重试。
+        self.assertEqual(list(history.values()), ['uncertain'])
         self.assertFalse(retry_path.exists())
-        self.assertEqual(list(json.loads(state_path.read_text(encoding='utf-8')).values()), ['completed'])
 
     def test_resumed_thread_hitting_limit_chains_without_nesting(self):
         source = runner['Session'](self.source_file, self.project)
@@ -1916,38 +1884,9 @@ class RateLimitRetryTests(unittest.TestCase):
         self.assertNotIn('resume', calls[1][0])
         self.assertEqual(''.join(calls[1][1]).strip(), initial_prompt)
 
-        retry_data = json.loads(retry_path.read_text(encoding='utf-8'))
-        self.assertEqual(retry_data['thread_id'], self.thread_id_2)
-        self.assertEqual(retry_data['attempts'], 2)
-        self.assertFalse(retry_data['opened'])
-        self.assertEqual([e['id'] for e in retry_data['abandoned_threads']], [self.thread_id])
-
-        # Restart watcher: T1 stays excluded because unchanged; resumes T2 and succeeds.
-        step2 = [0]
-
-        def disconnect_two(timeout):
-            if timeout == 0:
-                return False
-            step2[0] += 1
-            if step2[0] == 1:
-                clock[0] = self.now + 60
-                return False
-            return True
-
-        with patch('subprocess.Popen', side_effect=fake_popen), \
-                patch.dict(runner['watch'].__globals__, watch_stdin=lambda: disconnect_two,
-                           show_thread=Mock()) as scope, \
-                patch('shutil.which', return_value=None), \
-                patch('time.time', side_effect=lambda: clock[0]):
-            runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
-            self.assertEqual(scope['show_thread'].call_args_list, [call(self.thread_id_2), call(self.thread_id_2)])
-
-        self.assertEqual(len(calls), 3)
-        self.assertIn('resume', calls[2][0])
-        self.assertEqual(calls[2][0][-2:], [self.thread_id_2, '-'])
-        self.assertEqual(''.join(calls[2][1]).strip(), runner['RETRY_PROMPT'])
+        # 最新守则单次失败即停止：回退新会话再次 429 后停止自动重试，不再重启续跑。
         self.assertFalse(retry_path.exists())
-        self.assertEqual(json.loads(state_path.read_text(encoding='utf-8'))[digest], 'completed')
+        self.assertEqual(json.loads(state_path.read_text(encoding='utf-8'))[digest], 'uncertain')
 
     def test_locked_mid_session_thread_falls_back_and_chains_at_limit(self):
         state_path, retry_path = self.state_paths()
