@@ -4,7 +4,7 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -2061,10 +2061,25 @@ class ThreadError(Exception):
     """A failed or unconfirmed turn must never be resubmitted automatically."""
 
 
+def windows_shell_path(path, pwsh, powershell):
+    """The WindowsApps execution alias cannot be launched in the unelevated sandbox."""
+    if not pwsh or not powershell:
+        return path
+    alias_dir = PureWindowsPath(pwsh).parent
+    if alias_dir.name.casefold() != 'windowsapps' or PureWindowsPath(powershell).parent == alias_dir:
+        return path
+    # Keep the system PATH untouched. Codex can use another pwsh or Windows PowerShell.
+    return ';'.join(part for part in path.split(';') if PureWindowsPath(part.strip('"')) != alias_dir)
+
+
 def start_turn(binary, session, prompt, validate, show=False, resume=None, on_thread=None):
     """Use Codex's local JSONL API. No fork, inherited transcript or caller-supplied session id."""
     command = [binary, 'app-server', '--stdio', '--disable', 'multi_agent', '--disable', 'multi_agent_v2']
-    with subprocess.Popen(command, cwd=session.project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    env = None
+    if sys.platform == 'win32':
+        env = os.environ.copy()
+        env['PATH'] = windows_shell_path(env.get('PATH', ''), shutil.which('pwsh.exe'), shutil.which('powershell.exe'))
+    with subprocess.Popen(command, cwd=session.project, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace') as process:
         lines = cli_lines(process, process.stdout)
 

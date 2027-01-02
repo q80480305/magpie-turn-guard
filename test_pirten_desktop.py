@@ -187,6 +187,16 @@ class DesktopAgentTests(unittest.TestCase):
             self.assertTrue(guard['show_thread'](self.tid))
             op.assert_called_once_with('codex://threads/' + self.tid)
 
+    def test_windows_uses_a_sandbox_compatible_shell_without_changing_system_path(self):
+        choose = guard['windows_shell_path']
+        store = r'C:\Users\test\AppData\Local\Microsoft\WindowsApps'
+        shell = r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+        original = 'C:\\Tools;"' + store.lower() + '";C:\\Windows\\system32'
+        self.assertEqual(choose(original, store + r'\pwsh.exe', shell), r'C:\Tools;C:\Windows\system32')
+        self.assertEqual(choose(original, store + r'\pwsh.exe', None), original)
+        self.assertEqual(choose(original, r'C:\Tools\pwsh.exe', shell), original)
+        self.assertEqual(choose(original, None, shell), original)
+
     def rpc(self, overrides=None, resume=False, validate=lambda: True):
         session = guard['Session'](self.write(end=None), self.project, True)
         session.read()
