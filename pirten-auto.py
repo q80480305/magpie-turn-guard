@@ -54,7 +54,7 @@ def route(provider, model):
     if not isinstance(model, str) or not re.fullmatch(r"(?:pirten/|priten/)?[A-Za-z0-9_.-]+", model):
         return False
     return provider == "pirten" or (
-        provider == "magpie" and model.startswith(("pirten/", "priten/")))
+        provider in ("magpie", "openai") and model.startswith(("pirten/", "priten/")))
 
 
 def confirms_handoff(message):
@@ -366,7 +366,7 @@ class Session:
             if data.get('effort') in VALID_EFFORTS:
                 self.effort = data['effort']
         elif category == 'response_item':
-            if kind == 'message' and data.get('role') == 'user' and self.provider in ('pirten', 'magpie'):
+            if kind == 'message' and data.get('role') == 'user' and self.provider in ('pirten', 'magpie', 'openai'):
                 self.user_message(data.get('content'))
             elif data.get('execution') != 'server' and kind in TOOL_PAIRS:
                 key = data.get('call_id')
@@ -623,7 +623,7 @@ class ProjectRoute:
                 meta = record.get('payload') or {}
                 cwd = meta.get('cwd')
                 if (record.get('type') != 'session_meta' or not supported_source(meta)
-                        or meta.get('model_provider') not in ('magpie', 'pirten')
+                        or meta.get('model_provider') not in ('magpie', 'pirten', 'openai')
                         or not isinstance(cwd, str) or not Path(cwd).is_absolute()):
                     return
                 project = Path(cwd).resolve(strict=True)
