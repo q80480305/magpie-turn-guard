@@ -589,12 +589,35 @@ async function copyTextWithFeedback(text, okLabel, statusId = "pirten-copy-statu
   }, 3000)
 }
 
-function healthLevel(turns, tokens, calls) {
-  const count = Math.max(turns, calls)
-  if (count >= 78 || tokens >= 220000) return 3
-  if (count >= 75 || tokens >= 180000) return 2
-  if (count >= 70 || tokens >= 160000) return 1
+const GPT_LIMITS = { turns: 130, calls: 140, tokens: 400000 }
+const GEMINI_LIMITS = { turns: 140, calls: 140, tokens: 1000000 }
+
+function healthLimits(inputLimit) {
+  // Older GPT snapshots may report 250K or omit the limit.
+  return inputLimit === GEMINI_LIMITS.tokens ? GEMINI_LIMITS : GPT_LIMITS
+}
+
+function healthLevel(turns, tokens, calls, inputLimit) {
+  const limits = healthLimits(inputLimit)
+  const countRatio = Math.max(turns / limits.turns, calls / limits.calls)
+  const inputRatio = tokens / limits.tokens
+  if (countRatio >= 0.90 || inputRatio >= 0.88) return 3
+  if (countRatio >= 0.85 || inputRatio >= 0.85) return 2
+  if (inputRatio >= 0.64) return 1
   return 0
+}
+
+function tokenUsage(tokens, limit) {
+  // Keep the displayed value below the warning point until the counter reaches it.
+  const usedK = Math.floor(tokens / 100) / 10
+  return usedK.toFixed(1) + "K / " + (limit === 1000000 ? "1M" : limit / 1000 + "K")
+}
+
+function healthMeter(id, value, limit, label, unit) {
+  const meter = document.getElementById(id)
+  meter.max = limit
+  meter.value = Math.max(value, 0)
+  meter.ariaLabel = label + "，" + Math.ceil(limit * 0.85) + unit + "预警，" + limit + unit + "上限"
 }
 
 function renderHealth() {
@@ -607,27 +630,36 @@ function renderHealth() {
   const observed = read("observed")
   const turns = read("turns")
   const tokens = read("tokens")
+  const limits = healthLimits(read("limit"))
   const calls = read("calls")
   const fresh = Date.now() - read("heartbeat") < 75000
   const local = fresh && listenerEnabled() && read("recorded") > 0 && read("counted") >= 0
-  const localLevel = local ? healthLevel(0, read("inputTokens"), read("counted")) : 0
-  const level = Math.max(healthLevel(turns, tokens, calls), localLevel)
+  const localTurns = read("assistantTurns")
+  const localLimits = healthLimits(read("inputLimit"))
+  const localTokens = read("inputTokens")
+  const localLevel = local ? healthLevel(localTurns, localTokens, read("counted"), localLimits.tokens) : 0
+  const level = Math.max(healthLevel(turns, tokens, calls, limits.tokens), localLevel)
   field("local").hidden = !local
   if (local) {
-    field("local").textContent = "最近会话 · Codex 累计 " + read("counted") +
-      " 次用量事件 · 待返回工具 " + read("outstanding") + " 个 · " + new Date(read("recorded")).toLocaleTimeString()
+    const turnText = localTurns >= 0 ? "约 " + localTurns + " / " + localLimits.turns + " 轮 · " : ""
+    const inputText = localTokens > 0 ? "输入 " + tokenUsage(localTokens, localLimits.tokens) + " · " : ""
+    const outstanding = read("outstanding")
+    const toolText = outstanding >= 0 ? "待返回工具 " + outstanding + " 个 · " : ""
+    field("local").textContent = "最近 Codex 会话 · " + turnText + read("counted") +
+      " 次用量事件 · " + inputText + toolText + new Date(read("recorded")).toLocaleTimeString()
   }
   const available = observed > 0 && turns >= 0 && tokens >= 0
   field("heading").closest("section").dataset.level = level
   field("time").textContent = available ? "最近请求 · " + new Date(observed).toLocaleString() : "等待本机请求"
-  field("turns").textContent = available ? turns + " 轮" : "—"
-  field("tokens").textContent = available ? (tokens / 1000).toFixed(1) + "K / 250K" : "—"
-  field("calls").textContent = available && calls >= 0 ? calls : "—"
+  field("turns").textContent = available ? turns + " / " + limits.turns + " 轮" : "—"
+  field("tokens").textContent = available ? tokenUsage(tokens, limits.tokens) : "—"
+  field("calls").textContent = available && calls >= 0 ? calls + " / " + limits.calls + " 次" : "—"
   field("pending").textContent = available && read("pending") >= 0 ? read("pending") : "—"
-  document.getElementById("turn-meter").value = Math.max(turns, 0)
-  document.getElementById("token-meter").value = Math.max(tokens, 0)
+  healthMeter("turn-meter", turns, limits.turns, "助手轮数", " 轮")
+  healthMeter("call-meter", calls, limits.calls, "累计调用", " 次")
+  healthMeter("token-meter", tokens, limits.tokens, "输入估算", " tokens")
   const advice = ["正常 · 网关计数从宿主启动时开始，Codex 计数来自本地会话记录。", "提前提醒 · 请整理目标、进度和验证结果。",
-    "建议交接 · 请写好 HANDOFF.md，核对待返回工具后再续接。", "接近上限 · 请尽快保存进度，核对已有会话后交接。"]
+    "交接预警 · 请写好 HANDOFF.md，核对待返回工具后再续接。", "接近上限 · 请尽快保存进度，核对已有会话后交接。"]
   field("advice").textContent = available || local ? advice[level] : "显示最近一次显式 Pirten Responses 请求。暂无数据时可查看 Magpie 日志。"
   field("listener").textContent = !listenerEnabled() ? "监听未启用" : !fresh ? "等待监听心跳"
     : read("discovery") === 2 ? "无法读取 Codex 项目信任配置，正在重试"

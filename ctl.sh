@@ -55,7 +55,8 @@ usage() {
   ./ctl.sh clear-headers [供应商ID...]
                                  清理旧版写入的 8 个会话轮换请求头模板（省略供应商 ID 时自动清理所有残留）
   ./ctl.sh pirten-handoff [--fix-config] [--claude] [--project [目录]] [--check] [--remove]
-                                 安装/检查 Pirten 使用规则与 75~78 轮 HANDOFF.md 自动交接规则（零请求改写）
+                                 安装/检查 Pirten 85% 交接预警与 HANDOFF.md 规则
+                                 GPT 111 轮 / 119 次调用 / 340K 输入，Gemini 119 轮 / 119 次调用 / 850K 输入
   ./ctl.sh pack [输出路径.zip]    打包生成干净无隐私残留的离线分享压缩包 (.zip)
   ./ctl.sh uninstall [--purge]   卸载插件并自动清理全部配置与缓存残留；
                                  加 --purge 会连同当前插件源码目录一并彻底删除
@@ -127,35 +128,37 @@ while idx < len(args):
 
 START = "<!-- magpie-turn-guard:pirten-handoff:start -->"
 END = "<!-- magpie-turn-guard:pirten-handoff:end -->"
+LIMITS = "GPT 130 轮 / 140 次调用 / 400K 输入（实验性），Gemini 140 轮 / 140 次调用 / 1M 输入"
+WARNINGS = "GPT 111 轮 / 119 次调用 / 340K 输入，Gemini 119 轮 / 119 次调用 / 850K 输入"
 
 CODEX_BLOCK = f"""{START}
-# Pirten 高通过率与多 Agent 避坑规则 + 75~78 轮自动交接规则（https://free.pirten.com/handoff）
+# Pirten 高通过率与多 Agent 避坑规则 + 85% 交接预警（https://free.pirten.com/handoff）
 
 > **适用范围**：仅当当前会话使用 Pirten 供应商（例如模型为 `pirten/*` 或连接 `free.pirten.com` / `api.pirten.com`）时严格执行以下规则；使用其他供应商（如 OpenMinds、OmniAi 等）时忽略本段规则。
 
 ## 高通过率与多 Agent 避坑硬规则（6 条）
 
-1. **在同一会话里完成开发和验证**。每个独立会话都要完成真实的端到端编程任务，从改代码到跑测试。至少 2 轮用户对话，助手回复和工具调用合计至少 15 轮。单轮问答、只查一行或不用工具的短活并入主会话，不要单独开会话或刻意凑轮数。
+1. **在同一会话里完成开发和验证**。每个独立会话都要完成真实的端到端编程任务，从改代码到跑测试。至少 2 轮用户对话，助手回复和工具调用合计至少 15 轮。黄金加分区间为 GPT 75–130 轮、Gemini 85–140 轮。GPT 区间含两端，每场可获一次 +10% 加分。单轮问答、只查一行或不用工具的短活并入主会话，不要单独开会话或刻意凑轮数。
 2. **多 Agent 不重复派发**。并行时，每个会话负责独立的模块或子任务，范围互不重叠。不要把同一道题或完全相同的提示词发到多个会话反复跑。重复任务不计入通过奖励。
 3. **不压缩上下文，不中途换模型**。关闭客户端的自动压缩，也不要手动压缩（`/compact`）。同一会话不要切到非本站模型继续开发。
 4. **用官方编程客户端接入**。支持 Responses 的客户端请用 `/v1/responses`。新版 Codex 用户请在 `~/.codex/config.toml` 顶层设置 `approvals_reviewer = "user"`，改由用户审批，停用本站未开放的自动审批模型 `codex-auto-review`。
 5. **保护密钥、凭据和私有代码**。提示词、命令行输出、日志、单元测试和交接文件中严禁出现真实 API Key、Token、PEM 私钥、个人敏感信息、公司私仓代码或公司和客户的保密资料。建议用隔离启动脚本（https://free.pirten.com/isolation），只开放当前项目目录。
-6. **提前交接，别误点撤回**。接近 75~78 轮或上下文接近 180K~200K tokens 时，按下方流程写好 `HANDOFF.md`，为 80 轮上限预留交接时间。在「我的质量」页，撤回标有「不重复计奖」的合格会话不影响通过率；撤回其他已通过或待定的会话会记为未通过，拉低通过率。
+6. **提前交接，别误点撤回**。任一指标达到下方 85% 预警点时，按流程写好 `HANDOFF.md`，为收尾和验证预留时间。在「我的质量」页，撤回标有「不重复计奖」的合格会话不影响通过率；撤回其他已通过或待定的会话会记为未通过，拉低通过率。
 
 ## Pirten 本地授权预检（插件补充）
 
 仅处理有权提交并授权商业训练及转许可的个人非涉密项目。执行命令前先检查来源及预计输出范围；查询部署状态优先只输出状态码、版本和验证结论，不返回网页正文。不要将第三方依赖源码、外部素材、课程原文或长日志带入工具输出和交接文件。交接只保留自写进度摘要和必要验证结果。授权不明确时停下确认，不删除版权声明、不伪造授权。详见 https://free.pirten.com/contribute 。
 
-## 75~78 轮自动交接硬规则
+## 按模型上限的 85% 自动交接
 
-Pirten 按历史助手轮数计算上限，工具调用也可能增加轮数。插件建议在约 75 轮开始交接，尽量在 78 轮前完成。
+Pirten 上限为 **{LIMITS}**。助手轮数按历史助手回复计算，累计调用含工具调用与重发。输入量按单次请求的上下文 token 数估算。
 
 1. **主动计数与预警**：
-   - 在连续开发与工具调用过程中，持续关注当前会话累计工具/助手轮次与上下文体积。
+   - 在连续开发与工具调用过程中，分别关注历史助手轮数、累计调用次数和当前上下文输入量。
    - 正常阶段专注于端到端代码修改、命令验证与排查，无需提前打断任务。
-2. **触发交接时机（满足任一条件即执行）**：
-   - 当前会话助手/工具轮次达到 **75 轮**；
-   - 或自估当前上下文输入已接近 **180K~200K tokens**（长日志、大文件较多时提前触发）。
+2. **触发交接时机**。按当前模型分别检查三项指标，任一达到预警点即执行交接。
+   - **{WARNINGS}**。
+   - 长日志、大文件较多时提前整理进度。
 3. **交接动作（写入 `HANDOFF.md` 后停下）**：
    - 立刻将当前进行中的最小改动收尾到可编译/可定位状态，不要在临近上限时开启新的大重构。
    - 在项目根目录创建或覆盖写入 `HANDOFF.md`（严禁包含任何真实密钥、Token、密码或个人隐私），必须包含以下 5 节：
@@ -176,9 +179,9 @@ SKILL_CONTENT = f"""---
 name: session-handoff
 description: >
   在 Pirten（free.pirten.com / api.pirten.com / pirten/*）开始编程任务或给多个 Agent 分工时，
-  执行 Pirten 使用规则和插件的 75~78 轮自动交接规则。
-  当编程会话接近 75~78 轮或上下文接近 180K~200K tokens 时，自动整理项目进度与下一步指令写入 HANDOFF.md，
-  并提示交接状态，为会话上限预留时间。
+  执行 Pirten 使用规则，上限为 {LIMITS}。
+  85% 交接预警点为 {WARNINGS}。累计调用含工具调用与重发。任一指标达到预警点时，
+  自动整理项目进度与下一步指令写入 HANDOFF.md 并提示交接状态。
 ---
 
 {CODEX_BLOCK}
@@ -202,34 +205,43 @@ def atomic_write(path, content):
         os.chmod(tmp, mode)
     os.replace(tmp, path)
 
-def has_handoff_rule(path):
+def read_rules(path):
     if not os.path.isfile(path):
-        return False
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            text = f.read()
-    except Exception:
-        return False
-    return START in text or ("HANDOFF.md" in text and ("78~80" in text or "75~78" in text))
+        return ""
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+def manual_rule(text):
+    # Also recognize unmarked rules from older handoff templates.
+    return "HANDOFF.md" in text and re.search(
+        r"(?<![0-9])(?:78\s*[~～–-]\s*80|75\s*[~～–-]\s*78|(?:55|60|70|111|119)\s*(?:轮|次)"
+        r"|(?:340|850)\s*[Kk]|85\s*[%％])", text)
+
+def rule_status(path):
+    text = read_rules(path)
+    if START in text and END in text:
+        template = SKILL_CONTENT if path == codex_skill else CODEX_BLOCK
+        return "current" if template.strip() in text else "outdated"
+    if START in text or END in text or manual_rule(text):
+        return "custom"
+    return "missing"
 
 def upsert_block(path, block):
-    existing = ""
-    if os.path.isfile(path):
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            existing = f.read()
-    pattern = re.compile(re.escape(START) + r"[\s\S]*?" + re.escape(END) + r"\n?", re.M)
+    existing = read_rules(path)
+    pattern = re.compile(re.escape(START) + r"[\s\S]*?" + re.escape(END) + r"\n?")
     if pattern.search(existing):
         updated = pattern.sub(block, existing, count=1)
         action = "已更新"
-    elif "HANDOFF.md" in existing and ("78~80" in existing or "75~78" in existing):
-        print(f"✓ 跳过 {path}（检测到已手工配置 HANDOFF.md 交接规则，未覆盖）")
+    elif START in existing or END in existing or manual_rule(existing):
+        print(f"✓ 跳过 {path}（检测到手工规则或不完整的交接标记，请手动核对）")
         return
     else:
-        sep = "" if not existing.strip() else ("\n\n" if not existing.endswith("\n\n") else "")
-        updated = (existing.rstrip() + sep + block) if existing.strip() else block
+        sep = "" if not existing or existing.endswith("\n\n") else ("\n" if existing.endswith("\n") else "\n\n")
+        updated = existing + sep + block
         action = "已写入"
-    atomic_write(path, updated)
-    print(f"✓ {action} {path}")
+    if updated != existing:
+        atomic_write(path, updated)
+        print(f"✓ {action} {path}")
 
 def remove_block(path):
     if not os.path.isfile(path):
@@ -293,17 +305,24 @@ def ensure_top_level_approvals_reviewer(cfg_path):
     print(f'✓ 已在 {cfg_path} 顶层写入 approvals_reviewer = "user"（停用 Pirten 未开放的 codex-auto-review）')
 
 if mode_check:
-    a_ok = has_handoff_rule(codex_agents)
-    s_ok = has_handoff_rule(codex_skill)
+    labels = {
+        "current": f"✓ 已配置 85% 交接预警（{WARNINGS}）。上限为 {LIMITS}。",
+        "outdated": "⚠ 托管规则待更新，请重新运行 ./ctl.sh pirten-handoff",
+        "custom": f"自定义规则，请手动核对 85% 交接预警（{WARNINGS}）",
+        "missing": "✗ 未配置",
+    }
+    print(f"Codex 全局规则 (~/.codex/AGENTS.md): {labels[rule_status(codex_agents)]}")
+    print(f"Codex 官方 Skill (~/.codex/skills/session-handoff/SKILL.md): {labels[rule_status(codex_skill)]}")
     c_st = check_top_level_approvals_reviewer(codex_config)
-    print(f"Codex 全局规则 (~/.codex/AGENTS.md): {'✓ 已配置交接规则' if a_ok else '✗ 未配置'}")
-    print(f"Codex 官方 Skill (~/.codex/skills/session-handoff/SKILL.md): {'✓ 已安装' if s_ok else '✗ 未安装'}")
     if c_st == "set:user":
         print('Codex config.toml (approvals_reviewer): ✓ 已设为 "user"')
     else:
         print(f'Codex config.toml (approvals_reviewer): ⚠ 未设为 "user"（当前: {c_st}）')
     if os.path.isfile(claude_md):
-        print(f"Claude 全局规则 (~/.claude/CLAUDE.md): {'✓ 已配置' if has_handoff_rule(claude_md) else '未配置'}")
+        print(f"Claude 全局规则 (~/.claude/CLAUDE.md): {labels[rule_status(claude_md)]}")
+    for pdir in project_dirs:
+        path = os.path.join(pdir, "AGENTS.md")
+        print(f"项目规则 ({path}): {labels[rule_status(path)]}")
     sys.exit(0)
 
 if mode_remove:
@@ -321,19 +340,20 @@ if mode_remove:
 
 if os.environ.get("MAGPIE_PIRTEN_PROJECT_ONLY") == "1" and len(project_dirs) == 1:
     path = os.path.join(project_dirs[0], "AGENTS.md")
-    if not has_handoff_rule(codex_agents) and not has_handoff_rule(path):
-        if os.path.islink(path):
-            sys.exit("无法写入符号链接")
+    if os.path.islink(path):
+        sys.exit("无法写入符号链接")
+    local = rule_status(path)
+    if local == "outdated" or (local == "missing" and rule_status(codex_agents) == "missing"):
         upsert_block(path, CODEX_BLOCK)
     sys.exit(0)
 
 upsert_block(codex_agents, CODEX_BLOCK)
 if os.path.isfile(codex_skill):
-    with open(codex_skill, "r", encoding="utf-8", errors="replace") as f:
-        cur_skill = f.read()
-    if START in cur_skill:
-        atomic_write(codex_skill, SKILL_CONTENT)
-        print(f"✓ 已更新 {codex_skill}")
+    cur_skill = read_rules(codex_skill)
+    if START in cur_skill and END in cur_skill:
+        if cur_skill != SKILL_CONTENT:
+            atomic_write(codex_skill, SKILL_CONTENT)
+            print(f"✓ 已更新 {codex_skill}")
     else:
         print(f"✓ 跳过 {codex_skill}（已存在自定义 session-handoff skill，未覆盖）")
 else:
@@ -646,43 +666,8 @@ else:
     print("Pirten 状态: 未启用（无旧请求头残留）")
 
 if pirten_selected:
-    home = os.path.expanduser("~")
-    agents_path = os.path.join(home, ".codex", "AGENTS.md")
-    skill_path = os.path.join(home, ".codex", "skills", "session-handoff", "SKILL.md")
-    cfg_path = os.path.join(home, ".codex", "config.toml")
-    def _has_rule(path):
-        if not os.path.isfile(path):
-            return False
-        try:
-            txt = open(path, "r", encoding="utf-8", errors="replace").read()
-            return "magpie-turn-guard:pirten-handoff:start" in txt or ("HANDOFF.md" in txt and ("78~80" in txt or "75~78" in txt))
-        except Exception:
-            return False
-    has_agents = _has_rule(agents_path)
-    has_skill = _has_rule(skill_path)
-    has_reviewer = False
-    if os.path.isfile(cfg_path):
-        try:
-            for line in open(cfg_path, "r", encoding="utf-8", errors="replace"):
-                s = line.strip()
-                if s.startswith("["):
-                    break
-                if s.replace(" ", "") == 'approvals_reviewer="user"':
-                    has_reviewer = True
-                    break
-        except Exception:
-            pass
-    if has_agents and has_skill and has_reviewer:
-        print('Pirten 官方交接: ✓ 已就绪（~/.codex/AGENTS.md + session-handoff Skill + approvals_reviewer="user"）')
-    else:
-        missing = []
-        if not has_agents:
-            missing.append("~/.codex/AGENTS.md")
-        if not has_skill:
-            missing.append("session-handoff Skill")
-        if not has_reviewer:
-            missing.append('approvals_reviewer="user"')
-        print("Pirten 官方交接: ⚠ 尚未完整配置（缺少: " + "、".join(missing) + "），建议执行 ./ctl.sh pirten-handoff --fix-config")
+    sys.stdout.flush()
+    subprocess.run(["bash", os.path.join(plugin_dir, "ctl.sh"), "pirten-handoff", "--check"], check=True)
 PY
     ;;
   pack)

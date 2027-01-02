@@ -132,6 +132,8 @@ STOP_REQUEST = re.compile(r"暂停|停止|取消|先别|等我|不要继续|别�
 TOOL_PAIRS = {name + "_call": name + "_call_output" for name in
               ("function", "custom_tool", "local_shell", "computer", "shell", "apply_patch")}
 TOOL_PAIRS["tool_search_call"] = "tool_search_output"
+MODEL_ITEMS = set(TOOL_PAIRS) | {"reasoning", "web_search_call", "image_generation_call", "mcp_call",
+                                "code_interpreter_call", "file_search_call"}
 RUNNING_CELL = re.compile(r'Script running with cell ID ([a-zA-Z0-9_.:-]{1,128})(?:\r?\n|$)')
 
 
@@ -263,6 +265,8 @@ class Session:
         self.turn = self.model = self.effort = None
         self.started = self.finished = self.observed = self.last_activity = 0
         self.calls = self.tokens = self.level = 0
+        self.assistant_turns = self.metrics_at = 0
+        self.in_model_group = False
         self.turns = self.user_messages = 0
         self.pending = {}
         self.cells = set()
@@ -318,6 +322,7 @@ class Session:
             self.turn = data.get('turn_id')
             self.started = self.last_activity = timestamp(record)
             self.turns += 1
+            self.in_model_group = False
             self.active = bool(self.turn)
             self.succeeded = False
             self.finished = 0
@@ -334,6 +339,7 @@ class Session:
         # A terminal event can reach the rollout before the final tool result.
         if (category == 'response_item' and kind in TOOL_PAIRS.values() and data.get('execution') != 'server'
                 and (self.active or self.limited)):
+            self.in_model_group = False
             self.tool_output(data)
             if record.get('timestamp'):
                 self.last_activity = timestamp(record)
@@ -360,6 +366,12 @@ class Session:
             if data.get('effort') in VALID_EFFORTS:
                 self.effort = data['effort']
         elif category == 'response_item':
+            # Group adjacent model items like the gateway. A Codex task can span many turns.
+            model_item = kind in MODEL_ITEMS or (kind == 'message' and data.get('role') == 'assistant')
+            if self.model and model_item and not self.in_model_group:
+                self.assistant_turns += 1
+                self.metrics_at = self.last_activity
+            self.in_model_group = model_item
             if kind == 'message' and data.get('role') == 'user' and self.provider in ('pirten', 'magpie'):
                 self.user_message(data.get('content'))
             elif data.get('execution') != 'server' and kind in TOOL_PAIRS:
@@ -377,7 +389,7 @@ class Session:
                 usage = (data.get('info') or {}).get('last_token_usage') or {}
                 self.calls += 1
                 self.tokens = int(usage.get('input_tokens') or 0)
-                self.observed = timestamp(record)
+                self.observed = self.metrics_at = timestamp(record)
                 if self.wait_deadlines and len(self.requests) > self.request_count and not self.stopped:
                     self.retire_old_waits()
             elif kind == 'turn_aborted':
@@ -767,7 +779,7 @@ def reconcile_starting(state_path, history, recent, now, show=False):
 
 def notify(level):
     text = {1: '请整理任务进度，准备交接。', 2: '已到交接点，请现在保存 HANDOFF.md。',
-            3: '接近调用上限，请立即保存进度并交接。'}[level]
+            3: '接近会话上限，请立即保存进度并交接。'}[level]
     print('Pirten 提醒：' + text, flush=True)
     if sys.platform == 'darwin':
         try:
@@ -778,12 +790,21 @@ def notify(level):
 
 
 def progress(session):
-    level = sum(session.calls >= calls or session.tokens >= tokens for calls, tokens in
-                ((70, 160000), (75, 180000), (78, 220000)))
+    gemini = re.search(r'(?:^|/)gemini(?:[._-]|$)', session.model or '', re.I)
+    turn_limit, input_limit = (140, 1000000) if gemini else (130, 400000)
+    count_ratio = max(session.assistant_turns / turn_limit, session.calls / 140)
+    input_ratio = session.tokens / input_limit
+    if count_ratio >= 0.90 or input_ratio >= 0.88:
+        level = 3
+    elif count_ratio >= 0.85 or input_ratio >= 0.85:
+        level = 2
+    else:
+        level = int(input_ratio >= 0.64)
     if session.active and level > session.level:
         notify(level)
     session.level = max(level, session.level)
-    print('PIRTEN_COUNT', int(session.observed * 1000), session.calls, session.tokens, len(session.pending), flush=True)
+    print('PIRTEN_COUNT', int(session.metrics_at * 1000), session.calls, session.tokens, len(session.pending),
+          input_limit, session.assistant_turns, flush=True)
 
 
 def recovery_id(session):
@@ -1005,7 +1026,7 @@ def follow_cli_progress(sessions, project, thread_id, child):
         elif not safe_relpath(sessions, child.path):
             return None
         child.read()
-        if child.complete and child.session_id == thread_id and child.source == 'exec' and child.model and child.observed:
+        if child.complete and child.session_id == thread_id and child.source == 'exec' and child.model and child.metrics_at:
             progress(child)
         return child
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
@@ -2078,10 +2099,10 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
             recent = changed_sessions(sessions, project, cache, scan_since)
             if 'starting' in history.values():
                 recovered = reconcile_starting(state_path, history, recent, now, show)
-            relevant = [s for s in recent if s.complete and s.model and s.observed]
+            relevant = [s for s in recent if s.complete and s.model and s.metrics_at]
             if relevant:
-                latest = max(relevant, key=lambda s: s.observed)
-                snapshot = (latest.observed, latest.calls, len(latest.pending))
+                latest = max(relevant, key=lambda s: s.metrics_at)
+                snapshot = (latest.metrics_at, latest.assistant_turns, latest.calls, len(latest.pending))
                 if snapshot != reported:
                     progress(latest)
                     reported = snapshot
@@ -2177,7 +2198,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
                     record_status(state_path, history, digest, status_name)
                     print('PIRTEN_RESULT', status, flush=True)
                     if not managed:
-                        raise SystemExit('达到调用上限，请核对原任务与项目后手动续接。')
+                        raise SystemExit('达到会话上限，请核对原任务与项目后手动续接。')
                     continue
                 if prompt == PROMPT and handoff(target) != current:
                     continue

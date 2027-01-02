@@ -1067,10 +1067,6 @@ function redactPirtenBody(body, logEnabled) {
   return result
 }
 
-const PIRTEN_HANDOFF_WARN_TURNS = 75
-const PIRTEN_HANDOFF_CRITICAL_TURNS = 78
-const PIRTEN_HANDOFF_WARN_TOKENS = 180000
-const PIRTEN_HANDOFF_CRITICAL_TOKENS = 220000
 // Pirten's read-only estimate is calibrated separately from folding budgets.
 const PIRTEN_ASCII_CHARS_PER_TOKEN = 4
 
@@ -1091,6 +1087,14 @@ function estimatePirtenTokens(value) {
   return tokens
 }
 
+function pirtenMetrics(body, model) {
+  return {
+    turns: segmentResponsesInput(body.input).turns.length,
+    tokens: estimatePirtenTokens(body),
+    limit: /(?:^|\/)gemini(?:[._-]|$)/i.test(model) ? 1000000 : 400000,
+  }
+}
+
 export function sessionMetrics(body, ctx) {
   if (!body || !Array.isArray(body.input) || !body.input.length || hasResponsesCompaction(body.input) ||
       (ctx.protocol && ctx.protocol !== "responses") || /\/compact\/?$/.test(ctx.path || "")) return
@@ -1105,27 +1109,34 @@ export function sessionMetrics(body, ctx) {
     if (isResponsesCallItem(item)) pending.add(item.call_id)
     if (isResponsesOutputItem(item)) pending.delete(item.call_id)
   }
-  return { turns: segmentResponsesInput(body.input).turns.length, tokens: estimatePirtenTokens(body), pending: pending.size }
+  return { ...pirtenMetrics(body, model), pending: pending.size }
 }
 
-function logPirtenHandoffReminder(body, protocol, opts) {
-  if (!opts.logCompactions || typeof console === "undefined" || typeof console.log !== "function") return
-  if (protocol !== "responses" && (protocol || !Array.isArray(body.input))) return
-  if (!Array.isArray(body.input) || body.input.length === 0) return
-  const { turns } = segmentResponsesInput(body.input)
-  const turnCount = turns.length
-  const estTokens = estimatePirtenTokens(body)
-  const approxK = Math.round(estTokens / 1000)
-  if (turnCount >= PIRTEN_HANDOFF_CRITICAL_TURNS || estTokens >= PIRTEN_HANDOFF_CRITICAL_TOKENS) {
-    console.log(
-      `[magpie-turn-guard] pirten CRITICAL: ${turnCount} turns / ~${approxK}K tokens — nearing the session limit, finish HANDOFF.md now (https://free.pirten.com/handoff)`
-    )
-  } else if (turnCount >= PIRTEN_HANDOFF_WARN_TURNS || estTokens >= PIRTEN_HANDOFF_WARN_TOKENS) {
-    console.log(
-      `[magpie-turn-guard] pirten handoff point: ${turnCount} turns / ~${approxK}K tokens — write HANDOFF.md before the session limit (https://free.pirten.com/handoff)`
-    )
-  } else if (turnCount >= 70 || estTokens >= 160000) {
-    console.log("[magpie-turn-guard] pirten prepare: " + turnCount + " turns / ~" + approxK + "K tokens，建议整理进度")
+function pirtenHandoffLevel({ turns, tokens, limit }, calls) {
+  // Compare each counter with its own cap. GPT reaches 85% at 111 turns or 119 calls.
+  const turnLimit = limit === 1000000 ? 140 : 130
+  const countRatio = Math.max(turns / turnLimit, calls / 140)
+  const inputRatio = tokens / limit
+  if (countRatio >= 0.90 || inputRatio >= 0.88) return 3
+  if (countRatio >= 0.85 || inputRatio >= 0.85) return 2
+  if (inputRatio >= 0.64) return 1
+  return 0
+}
+
+export function logPirtenHandoffReminder(metrics, calls = 0) {
+  if (typeof console === "undefined" || typeof console.log !== "function") return
+  const level = pirtenHandoffLevel(metrics, calls)
+  if (!level) return
+  // The request hook also sees retries. Report a crossing only if the turn/token log won't cover it.
+  if (calls && level === pirtenHandoffLevel(metrics, calls - 1)) return
+  const count = calls ? calls + " calls" : metrics.turns + " turns"
+  const usage = count + " / ~" + Math.round(metrics.tokens / 1000) + "K tokens"
+  if (level === 3) {
+    console.log("[magpie-turn-guard] pirten CRITICAL: " + usage + " — nearing the session limit, finish HANDOFF.md now (https://free.pirten.com/handoff)")
+  } else if (level === 2) {
+    console.log("[magpie-turn-guard] pirten handoff point: " + usage + " — write HANDOFF.md now (https://free.pirten.com/handoff)")
+  } else {
+    console.log("[magpie-turn-guard] pirten prepare: " + usage + "，建议整理进度")
   }
 }
 
@@ -1250,7 +1261,9 @@ export function onProvider(body, ctx) {
       return undefined
     }
     if (ctx.state) ctx.state.guardReport = opts.logCompactions
-    logPirtenHandoffReminder(body, protocol, opts)
+    if (opts.logCompactions && (!protocol || protocol === "responses") && Array.isArray(body.input) && body.input.length) {
+      logPirtenHandoffReminder(pirtenMetrics(body, body.model || ctx.model))
+    }
     const sanitized = opts.pirtenRedactionEnabled
       ? redactPirtenBody(body, opts.logCompactions)
       : body

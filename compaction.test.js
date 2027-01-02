@@ -16,7 +16,7 @@ test("Pirten never folds history, rotates session metadata, or injects reminders
     thread_id: "orig-pirten-thread",
     "x-codex-turn-metadata": JSON.stringify({ session_id: "orig-pirten-thread", thread_id: "orig-pirten-thread" }),
   }
-  const longInput = history(92)
+  const longInput = history(130)
   const body = {
     model: "gpt-6.3-astra",
     prompt_cache_key: "orig-pirten-thread",
@@ -205,57 +205,54 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
       protocol: "responses",
       options: { providers: ["pirten"], pirtenGuardEnabled: true, pirtenOutputLimitEnabled: false, logCompactions: true },
     }
-    // Below 70 turns and below 160K tokens -> no warning
-    assert.equal(onProvider({ input: history(40) }, logCtx), undefined)
+    assert.equal(onProvider({ input: history(110) }, logCtx), undefined)
     assert.equal(logged.length, 0)
 
-    // At 75 turns -> early handoff reminder, zero mutation
-    const body75 = {
+    const handoffBody = {
       prompt_cache_key: "pirten-stay-same",
       client_metadata: { session_id: "pirten-stay-same" },
-      input: [...history(75), { role: "user", content: "PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG" }],
+      input: [...history(111), { role: "user", content: "PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG" }],
     }
-    const snap75 = structuredClone(body75)
-    assert.equal(onProvider(body75, logCtx), undefined)
-    assert.deepEqual(body75, snap75)
+    const snapshot = structuredClone(handoffBody)
+    assert.equal(onProvider(handoffBody, logCtx), undefined)
+    assert.deepEqual(handoffBody, snapshot)
     assert.equal(logged.length, 1)
-    assert.match(logged[0], /\[magpie-turn-guard\] pirten handoff point: 75 turns/)
+    assert.match(logged[0], /\[magpie-turn-guard\] pirten handoff point: 111 turns/)
     assert.ok(!logged[0].includes("PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG"))
 
-    // At 78 turns -> CRITICAL warning, still zero mutation
-    assert.equal(onProvider({ input: history(78) }, logCtx), undefined)
+    assert.equal(onProvider({ input: history(117) }, logCtx), undefined)
     assert.equal(logged.length, 2)
-    assert.match(logged[1], /\[magpie-turn-guard\] pirten CRITICAL: 78 turns/)
+    assert.match(logged[1], /\[magpie-turn-guard\] pirten CRITICAL: 117 turns/)
 
-    // Reasoning encrypted_content should not false-trigger 180K token warning
+    // Reasoning encrypted_content is excluded even when larger than the input cap.
     const encryptedBody = {
       input: [
         { role: "user", content: "hi" },
-        { type: "reasoning", encrypted_content: "A".repeat(700000) },
+        { type: "reasoning", encrypted_content: "A".repeat(1700000) },
         { role: "assistant", content: "ok" },
       ],
     }
     assert.equal(onProvider(encryptedBody, logCtx), undefined)
     assert.equal(logged.length, 2)
 
-    // 760K ASCII characters should be estimated at ~190K tokens by both paths.
+    // Both paths estimate four ASCII characters per token.
     const largeTextBody = {
       model: "pirten/demo",
       input: [
-        { role: "user", content: "x".repeat(760000) },
+        { role: "user", content: "x".repeat(1360000) },
         { role: "assistant", content: "ok" },
       ],
     }
     assert.equal(onProvider(largeTextBody, logCtx), undefined)
     assert.equal(logged.length, 3)
     assert.match(logged[2], /\[magpie-turn-guard\] pirten handoff point: 1 turns/)
-    assert.match(logged[2], /~190K tokens/)
-    assert.equal(Math.round(sessionMetrics(largeTextBody, logCtx).tokens / 1000), 190)
+    assert.match(logged[2], /~340K tokens/)
+    assert.equal(Math.round(sessionMetrics(largeTextBody, logCtx).tokens / 1000), 340)
 
-    // ~220K ASCII tokens -> CRITICAL
+    // 88% of GPT's input limit triggers the urgent reminder.
     const criticalTextBody = {
       input: [
-        { role: "user", content: "x".repeat(880000) },
+        { role: "user", content: "x".repeat(1408000) },
         { role: "assistant", content: "ok" },
       ],
     }
@@ -266,7 +263,7 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     // Non-ASCII text still counts about one token per character.
     const cjkBody = {
       input: [
-        { role: "user", content: "\u4e2d".repeat(190000) },
+        { role: "user", content: "\u4e2d".repeat(340000) },
         { role: "assistant", content: "ok" },
       ],
     }
@@ -315,6 +312,34 @@ test("budget recheck counts protected content and reports an irreducible overrun
 })
 
 
+test('Pirten applies each model’s input and turn limits at the exact thresholds', t => {
+  const logs = []
+  t.mock.method(console, 'log', message => logs.push(message))
+  const context = { ...ctx, options: { ...ctx.options, logCompactions: true, pirtenOutputLimitEnabled: false } }
+  for (const [model, limit, prepare, handoff, urgent, turns, urgentTurns] of [
+    ['pirten/gpt-5', 400000, 256000, 340000, 352000, 111, 117],
+    ['pirten/Gemini-3-pro', 1000000, 640000, 850000, 880000, 119, 126],
+  ]) {
+    const request = { model, input: [{ role: 'user', content: '' }] }
+    const metrics = sessionMetrics(request, context)
+    assert.equal(metrics.limit, limit)
+    for (const [tokens, label] of [[prepare - 1, null], [prepare, /prepare/], [handoff - 1, /prepare/],
+      [handoff, /handoff point/], [urgent - 1, /handoff point/], [urgent, /CRITICAL/]]) {
+      request.input[0].content = 'x'.repeat((tokens - metrics.tokens) * 4)
+      assert.equal(sessionMetrics(request, context).tokens, tokens)
+      assert.equal(onProvider(request, context), undefined)
+      if (label) assert.match(logs.pop(), label)
+      assert.equal(logs.length, 0)
+    }
+    for (const [count, label] of [[turns - 1, null], [turns, /handoff point/],
+      [urgentTurns - 1, /handoff point/], [urgentTurns, /CRITICAL/]]) {
+      assert.equal(onProvider({ model, input: history(count) }, context), undefined)
+      if (label) assert.match(logs.pop(), label)
+      assert.equal(logs.length, 0)
+    }
+  }
+})
+
 test('session metrics respect scope, pending tools and compact requests', () => {
   const request = { model: 'pirten/demo', input: [...history(70), { role: 'user', content: 'go' }, call('a'), call('b'), output('b')] }
   const metrics = sessionMetrics(request, ctx)
@@ -330,8 +355,8 @@ test('structured errors produce one safe hint and never replay or rewrite output
   const logs = []
   t.mock.method(console, 'log', message => logs.push(message))
   const context = { ...ctx, state: {}, options: { ...ctx.options, logCompactions: true } }
-  onProvider({ input: history(70) }, context)
-  assert.match(logs.pop(), /prepare/)
+  onProvider({ input: history(111) }, context)
+  assert.match(logs.pop(), /handoff point: 111 turns/)
   const error = { code: 'invalid_vault_reference', message: 'private' }
   assert.equal(onEvent({ type: 'response.output_text.delta', delta: error.message }, context), undefined)
   assert.equal(onEvent({ type: 'response.failed', response: { error } }, context), undefined)

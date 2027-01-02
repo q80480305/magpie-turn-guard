@@ -64,6 +64,10 @@ async function exerciseWatcher(t, interrupt) {
   const writeRecords = records => writeFileSync(rollout, records.map(r => JSON.stringify(r)).join('\n') + '\n')
   if (interrupt) {
     writeFileSync(config, trust)
+    writeFileSync(join(project, 'AGENTS.md'), [
+      '保留项目开头', '<!-- magpie-turn-guard:pirten-handoff:start -->',
+      '70 轮 / 70 次调用交接预警 HANDOFF.md', '<!-- magpie-turn-guard:pirten-handoff:end -->', '保留项目结尾',
+    ].join('\n'))
     writeRecords([meta, context])
   }
   const win = process.platform === 'win32'
@@ -110,6 +114,7 @@ async function exerciseWatcher(t, interrupt) {
       meta,
       { type: 'event_msg', timestamp: started, payload: { type: 'task_started', turn_id: 'one' } },
       context,
+      { type: 'response_item', timestamp: started, payload: { type: 'message', role: 'assistant' } },
       { type: 'event_msg', timestamp: new Date(Date.now() + 1000).toISOString(), payload: {
         type: 'task_complete', turn_id: 'one', last_agent_message: '交接点 新开 HANDOFF.md 继续执行',
       } },
@@ -117,14 +122,27 @@ async function exerciseWatcher(t, interrupt) {
     const calls = join(root, 'calls')
     await waitUntil(() => existsSync(calls), 'expected mock Codex invocation', logs)
     await delay(2200)
+    assert.match(status(), /--guard-assistantTurns:1;/)
+    assert.match(status(), /--guard-counted:0;/)
+    assert.match(status(), /--guard-inputLimit:400000;/)
     assert.equal(readFileSync(calls, 'utf8').trim(), 'ran')
     assert.equal(logs.filter(line => line.includes('已开始监听')).length, interrupt ? 2 : 1)
     assert.equal(logs.filter(line => line.includes('监听退出')).length, interrupt ? 1 : 0)
     if (!logs.join('').includes('未找到 bash')) {
       const rules = readFileSync(join(project, 'AGENTS.md'), 'utf8')
-      assert.match(rules, /magpie-turn-guard:pirten-handoff:start/)
-      assert.match(rules, /75 轮开始交接/)
-      assert.doesNotMatch(rules, /避开 100 次调用上限/)
+      assert.equal(rules.match(/magpie-turn-guard:pirten-handoff:start/g).length, 1)
+      assert.match(rules, /GPT 130 轮 \/ 140 次调用 \/ 400K 输入/)
+      assert.match(rules, /Gemini 140 轮 \/ 140 次调用 \/ 1M 输入/)
+      assert.match(rules, /85% 交接预警/)
+      assert.match(rules, /GPT 111 轮 \/ 119 次调用 \/ 340K 输入/)
+      assert.match(rules, /Gemini 119 轮 \/ 119 次调用 \/ 850K 输入/)
+      assert.match(rules, /累计调用含工具调用与重发/)
+      assert.match(rules, /GPT 75–130 轮、Gemini 85–140 轮/)
+      assert.doesNotMatch(rules, /75~78|70 轮|100 次调用|250K|720K|58–75/)
+      if (interrupt) {
+        assert.ok(rules.startsWith('保留项目开头'))
+        assert.ok(rules.endsWith('保留项目结尾'))
+      }
     }
     assert.match(status(), /--guard-ready:1;/)
     assert.match(status(), /--guard-result:1;/)
@@ -186,32 +204,55 @@ test('local hook separates sessions and publishes numeric counters only', async 
     copyFileSync(new URL(file, import.meta.url), join(dir, file))
   }
   const hook = await import(pathToFileURL(join(dir, 'health.hooks.js')).href)
+  const logs = []
+  t.mock.method(console, 'log', message => logs.push(message))
   const request = { model: 'pirten/demo', input: [{ role: 'user', content: 'private text' }] }
   for (const [session, calls] of [['private-id', 1], ['other', 1], ['private-id', 2], [undefined, -1]]) {
     assert.equal(await hook.onRequest(request, { session, options: { providers: ['pirten'] } }), undefined)
     const result = readFileSync(join(dir, 'page', 'session.css'), 'utf8')
     assert.ok(result.includes('--guard-calls:' + calls + ';'))
+    assert.match(result, /--guard-limit:400000;/)
     assert.match(result, /^:root\{(?:--guard-[a-z]+:-?\d+;)+\}$/)
     assert.doesNotMatch(result, /private/)
   }
+  // Repeated requests can reach the call threshold with no assistant history.
+  for (let calls = 3; calls <= 140; calls++) {
+    await hook.onRequest(request, { session: 'private-id', options: { providers: ['pirten'] } })
+    assert.equal(logs.length, calls >= 126 ? 2 : calls >= 119 ? 1 : 0)
+  }
+  assert.match(logs[0], /handoff point: 119 calls.*HANDOFF.md/)
+  assert.match(logs[1], /CRITICAL: 126 calls/)
+  assert.doesNotMatch(logs.join(''), /private/)
 })
 
 test('health thresholds use the most urgent signal', () => {
   const source = readFileSync(new URL('./page/app.js', import.meta.url), 'utf8')
   const level = runInNewContext(source.replace(/\ninit\(\)\s*$/, '\nhealthLevel'))
-  assert.equal(level(69, 159999, -1), 0)
-  for (const [turns, tokens, expected] of [[70, 160000, 1], [75, 180000, 2], [78, 220000, 3]]) {
-    assert.equal(level(turns, 0, 0), expected)
-    assert.equal(level(0, tokens, 0), expected)
-    assert.equal(level(0, 0, turns), expected)
+  for (const [limit, turns, urgentTurns, prepare, handoff, urgent] of [
+    [400000, 111, 117, 256000, 340000, 352000],
+    [1000000, 119, 126, 640000, 850000, 880000],
+  ]) {
+    assert.equal(level(turns - 1, prepare - 1, 118, limit), 0)
+    assert.equal(level(turns, 0, -1, limit), 2)
+    assert.equal(level(urgentTurns - 1, 0, 125, limit), 2)
+    assert.equal(level(urgentTurns, 0, 0, limit), 3)
+    assert.equal(level(0, 0, 119, limit), 2)
+    assert.equal(level(0, 0, 126, limit), 3)
+    assert.equal(level(0, prepare, 0, limit), 1)
+    assert.equal(level(0, handoff - 1, 0, limit), 1)
+    assert.equal(level(0, handoff, 0, limit), 2)
+    assert.equal(level(0, urgent - 1, 0, limit), 2)
+    assert.equal(level(turns, urgent, 119, limit), 3)
   }
+  assert.equal(level(100, 220000, 100, 250000), 0)
+  assert.equal(level(111, 0, -1), 2)
 })
 
 test('health panel reports 429 retries, exhaustion and pending tools independently of listener readiness', () => {
   const fields = {}
   for (const id of ['health-local', 'health-heading', 'health-time', 'health-turns', 'health-tokens',
     'health-calls', 'health-pending', 'health-advice', 'health-listener', 'health-result', 'health-resume',
-    'turn-meter', 'token-meter', 'pirten-auto', 'enabled-toggle', 'pirten-guard-toggle']) {
+    'turn-meter', 'call-meter', 'token-meter', 'pirten-auto', 'enabled-toggle', 'pirten-guard-toggle']) {
     fields[id] = { dataset: {}, checked: true, closest: () => ({ dataset: {} }) }
   }
   fields['providers-input'] = { value: 'pirten' }
@@ -226,12 +267,56 @@ test('health panel reports 429 retries, exhaustion and pending tools independent
   render()
   assert.match(fields['health-result'].textContent, /429 限流，正在退避自动重试/)
   assert.equal(fields['health-resume'].dataset.review, 'true')
+  values['--guard-recorded'] = String(Date.now())
+  values['--guard-counted'] = '0'
+  values['--guard-assistantTurns'] = '111'
+  render()
+  assert.match(fields['health-local'].textContent, /111 \/ 130 轮.*0 次用量事件/)
+  assert.match(fields['health-advice'].textContent, /交接预警.*HANDOFF.md/)
+  values['--guard-inputLimit'] = '1000000'
+  values['--guard-inputTokens'] = '850000'
+  render()
+  assert.match(fields['health-local'].textContent, /111 \/ 140 轮.*850.0K \/ 1M/)
+  assert.match(fields['health-advice'].textContent, /交接预警/)
+  values['--guard-inputTokens'] = '849999'
+  render()
+  assert.match(fields['health-local'].textContent, /849\.9K \/ 1M/)
+  assert.match(fields['health-advice'].textContent, /提前提醒/)
+  delete values['--guard-inputTokens']
+  delete values['--guard-assistantTurns']
+  values['--guard-counted'] = '118'
+  render()
+  assert.match(fields['health-advice'].textContent, /正常/)
+  assert.doesNotMatch(fields['health-local'].textContent, /-1|轮/)
+  delete values['--guard-recorded']
   values['--guard-observed'] = String(Date.now())
-  values['--guard-turns'] = '90'
+  values['--guard-turns'] = '15'
+  values['--guard-tokens'] = '250000'
+  values['--guard-limit'] = '1000000'
+  values['--guard-calls'] = '119'
+  render()
+  assert.equal(fields['health-turns'].textContent, '15 / 140 轮')
+  assert.equal(fields['turn-meter'].max, 140)
+  assert.match(fields['turn-meter'].ariaLabel, /119 轮预警/)
+  assert.equal(fields['health-calls'].textContent, '119 / 140 次')
+  assert.equal(fields['call-meter'].value, 119)
+  assert.equal(fields['call-meter'].max, 140)
+  assert.equal(fields['health-tokens'].textContent, '250.0K / 1M')
+  assert.equal(fields['token-meter'].max, 1000000)
+  assert.match(fields['health-advice'].textContent, /交接预警.*HANDOFF.md/)
+  delete values['--guard-calls']
+  delete values['--guard-limit']
+  values['--guard-turns'] = '117'
   values['--guard-tokens'] = '127000'
   values['--guard-result'] = '15'
   render()
-  assert.equal(fields['health-turns'].textContent, '90 轮')
+  assert.equal(fields['health-turns'].textContent, '117 / 130 轮')
+  assert.equal(fields['turn-meter'].max, 130)
+  assert.match(fields['turn-meter'].ariaLabel, /111 轮预警/)
+  assert.equal(fields['health-calls'].textContent, '—')
+  assert.equal(fields['health-tokens'].textContent, '127.0K / 400K')
+  assert.equal(fields['token-meter'].max, 400000)
+  assert.match(fields['health-advice'].textContent, /接近上限/)
   assert.match(fields['health-result'].textContent, /持续 429 限流超限/)
   values['--guard-result'] = '10'
   render()
@@ -284,7 +369,7 @@ test('server clears the previous count on a new thread and reports 429 retries',
     await isolatedGuard({}, { pirtenAutoEnabled: true, providers: ['pirten'] })
     await waitUntil(() => logs.some(l => l.includes('持续 429 限流未恢复')), 'expected 429 status logs', logs)
     const css = readFileSync(join(dir, 'page', 'listener.css'), 'utf8')
-    assert.doesNotMatch(css, /--guard-(counted|recorded|inputTokens|outstanding):/)
+    assert.doesNotMatch(css, /--guard-(counted|recorded|inputTokens|outstanding|inputLimit|assistantTurns):/)
     assert.match(css, /--guard-result:15;/)
     assert.ok(logs.some(l => l.includes('触发 429 限流，正在退避自动重试')), logs.join('\n'))
     assert.ok(logs.some(l => l.includes('正在重试续接')), logs.join('\n'))
