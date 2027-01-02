@@ -181,6 +181,32 @@ class DesktopAgentTests(unittest.TestCase):
         self.watch()
         self.launch.assert_not_called()
 
+    def test_explicit_restart_distinguishes_a_historical_note_from_a_pause(self):
+        previous = '旧 HANDOFF 中的暂停信息只作历史。'
+        restart = '用户已重新要求继续。' + previous
+        self.handoff()
+        for prompt in (previous, restart + '这次先暂停。', '等我确认。' + restart,
+                       restart + '取消任务', '请继续执行。旧交接文件里的暂停说明仍然生效。'):
+            with self.subTest(prompt=prompt):
+                self.write(prompt=prompt, end=CONFIRM)
+                self.watch()
+                self.launch.assert_not_called()
+        self.write(prompt=restart, end=CONFIRM)
+        self.watch()
+        self.launch.assert_called_once()
+        self.assertEqual(self.launch.call_args.args[2], guard['PROMPT'])
+
+    def test_an_old_pause_never_authorizes_raw_relay_or_clears_current_stop(self):
+        restart = '请继续执行。旧交接文件里的暂停记录仅供参考。'
+        path = self.write(prompt=restart)
+        session = guard['Session'](path, self.project, True)
+        session.read()
+        self.assertFalse(session.stopped)
+        self.assertIsNone(session.recovery()[1])
+        session.add_request('暂停')
+        session.add_request(restart)
+        self.assertTrue(session.stopped)
+
     def test_windows_opens_only_a_valid_codex_uri(self):
         with patch('sys.platform', 'win32'), patch('os.startfile', create=True) as op:
             self.assertFalse(guard['show_thread']('new?prompt=bad'))

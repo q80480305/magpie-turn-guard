@@ -33,10 +33,15 @@ class Responses(BaseHTTPRequestHandler):
         self.rfile.read(int(self.headers['Content-Length']))
         thread_id = self.headers.get('thread-id')
         self.server.pairs.append((thread_id, self.headers.get('session-id')))
+        text = 'ok'
+        target = self.server.handoffs.get(thread_id)
+        if target:
+            target.write_text('目标\n已完成\n验证\n下一步\n约束', encoding='utf-8')
+            text = f'请新开一个会话，阅读 {target.name} 继续执行。'
         response = dict(id='resp_' + uuid4().hex, object='response', created_at=int(time.time()),
                         model=model, status='in_progress', output=[])
         item = dict(type='message', role='assistant', id='msg_' + uuid4().hex, status='completed',
-                    content=[dict(type='output_text', text='ok', annotations=[])])
+                    content=[dict(type='output_text', text=text, annotations=[])])
         events = []
 
         def add(kind, **fields):
@@ -45,7 +50,7 @@ class Responses(BaseHTTPRequestHandler):
 
         add('response.created', response=response)
         add('response.output_item.added', output_index=0, item=dict(item, content=[], status='in_progress'))
-        add('response.output_text.delta', item_id=item['id'], output_index=0, content_index=0, delta='ok')
+        add('response.output_text.delta', item_id=item['id'], output_index=0, content_index=0, delta=text)
         add('response.output_item.done', output_index=0, item=item)
         usage = dict(input_tokens=32, output_tokens=1, total_tokens=33,
                      input_tokens_details=dict(cached_tokens=0), output_tokens_details=dict(reasoning_tokens=0))
@@ -95,12 +100,42 @@ trust_level = "trusted"
             _, session, _ = guard['inspect_child_thread'](home / 'sessions', project, tid)
             assert session.succeeded and session.source == 'vscode' and session.tree_id == session.session_id == tid
             assert session.turns == (2 if tid == a else 1)
-    print('Independent threads, transport IDs, same-thread follow-up and persisted rollouts passed.')
+        # Exercise the real watcher, including persisted terminal events and simultaneous handoffs.
+        since = time.time() - 1
+        server.handoffs = {tid: project / f'HANDOFF.{tid}.md' for tid in (a, b)}
+        for tid, task in [(a, '请继续执行。旧 HANDOFF 中的暂停信息只作历史。'), (b, 'Finish the parser checks')]:
+            resumed, answer = guard['start_turn'](binary, source, task, lambda: True, resume=tid)
+            assert resumed == tid and server.handoffs[tid].name in answer
+        history = {}
+        journal = home / 'journal.json'
+        deadline = time.monotonic() + 45
+
+        def disconnected(timeout):
+            time.sleep(min(timeout, 0.1))
+            return time.monotonic() > deadline or (len(history) == 2 and 'starting' not in history.values())
+
+        guard['watch_threads'](project, home, binary, False, True, since, journal, history, disconnected)
+        assert len(history) == 2 and set(history.values()) == {'completed'}, history
+        assert server.pairs[3:5] == [(a, a), (b, b)]
+        children = server.pairs[5:]
+        assert len(children) == 2 and len({a, b} | {t for t, _ in children}) == 4
+        received = set()
+        for tid, transport in children:
+            _, session, _ = guard['inspect_child_thread'](home / 'sessions', project, tid)
+            assert tid == transport == session.tree_id == session.session_id and session.succeeded
+            assert session.from_handoff and session.turns == 1
+            rollout = session.path.read_text(encoding='utf-8')
+            matching = {doc.name for doc in server.handoffs.values() if doc.name in rollout}
+            assert len(matching) == 1
+            received.update(matching)
+        assert received == {doc.name for doc in server.handoffs.values()}
+    print('Independent threads, same-thread follow-up and two parallel, scoped handoffs passed.')
 
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Responses) as server:
         server.pairs = []
+        server.handoffs = {}
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             smoke(Path(tmp).resolve(), server)

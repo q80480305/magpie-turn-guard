@@ -142,6 +142,11 @@ PRIVATE = re.compile(r"[\x00-\x08\x0e-\x1f]|\x60\x60\x60|://|@|[/\\](?:Users|hom
                      r"[a-z0-9_=-]{24,}|\d{7,}|密码|口令|密钥|凭据|私钥|保密|身份[证證]|手机号|"
                      r"authorization|bearer|cookie|token|passw|secret|api[ _-]?key|pirten_ref|-----BEGIN", re.I)
 STOP_REQUEST = re.compile(r"暂停|停止|取消|先别|等我|不要继续|别继续|仅解释|只解释|先确认|\b(?:stop|cancel|pause|wait)\b", re.I)
+# In a new instruction an explicitly superseded pause may describe an old handoff.
+# Only exempt that reference, never another stop in the same message or turn.
+HISTORICAL_PAUSE = re.compile(
+    r'旧\s*(?:HANDOFF(?:\.md)?|交接(?:文档|文件|记录))\s*[中里]的暂停(?:信息|记录|说明)'
+    r'(?:只作历史|仅作历史|仅供参考)', re.I)
 TOOL_PAIRS = {name + "_call": name + "_call_output" for name in
               ("function", "custom_tool", "local_shell", "computer", "shell", "apply_patch")}
 TOOL_PAIRS["tool_search_call"] = "tool_search_output"
@@ -532,7 +537,11 @@ class Session:
 
     def add_request(self, text):
         if STOP_REQUEST.search(text):
-            self.stopped = True
+            # The old note itself must never become an automatically relayed user prompt.
+            self.no_relay = True
+            if not re.search(r'已(?:重新|明确)要求继续|请继续执行', text) or STOP_REQUEST.search(
+                    HISTORICAL_PAUSE.sub('', text)):
+                self.stopped = True
         # Never trim away a qualification, include tool text or relay a mixed-media request.
         if (not text or len(text) > 400 or PRIVATE.search(text)
                 or text.startswith(('<', '#', '原会话因 Pirten', '原续接会话因 Pirten',
