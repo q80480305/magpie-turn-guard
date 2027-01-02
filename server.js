@@ -30,7 +30,9 @@ function listenerStatus(result) {
   }
   // Restarting is a live worker state. Retiring a project must clear it without losing the last result.
   const recovering = interrupted > 0 && interrupted >= resultTime && lastResult !== 5
-  publish('listener', { ...latest, ready, total, discovery: workers.get(discovery)?.status || 0,
+  const probe = workers.get(discovery)
+  publish('listener', { ...latest, ready, total, discovery: probe?.status || 0, unmatched: probe?.unmatched || 0,
+    trustProtected: probe?.protected || 0,
     result: recovering ? 8 : lastResult, resultTime: recovering ? interrupted : resultTime, heartbeat: Date.now() })
 }
 
@@ -72,7 +74,7 @@ function watcherMessage(entry, line) {
   else if (line.includes('启动失败')) listenerStatus(3)
   else if (line.includes('待核对')) listenerStatus(4)
   else if (line.includes('交接记录损坏')) listenerStatus(5)
-  else if (line.includes('正在创建新的') || line.includes('正在重试续接')) listenerStatus(6)
+  else if (line.includes('正在创建新的') || line.includes('正在重试续接') || line.includes('仍在运行')) listenerStatus(6)
   else if (line.includes('未匹配到有效')) listenerStatus(7)
 }
 
@@ -102,6 +104,10 @@ function discoveryMessage(entry, line) {
   }
   markReady(entry)
   entry.status = data.status
+  entry.protected = data.status === 1 && Number.isSafeInteger(data.protected) && data.protected > 0
+    ? data.protected : 0
+  entry.unmatched = data.status === 1 && Number.isSafeInteger(data.unmatched) && data.unmatched > 0
+    ? data.unmatched : 0
   for (const key of workers.keys()) {
     if (key !== discovery && !selected.has(key)) stopWorker(key)
   }
@@ -164,6 +170,8 @@ function restartWatcher(project, entry) {
   entry.child = null
   entry.ready = false
   entry.status = 0
+  entry.unmatched = 0
+  entry.protected = 0
   const delay = restartDelays[Math.min(entry.failures++, restartDelays.length - 1)]
   entry.interrupted = Date.now()
   listenerStatus()

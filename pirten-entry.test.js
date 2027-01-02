@@ -196,8 +196,44 @@ async function exerciseWatcher(t, interrupt) {
     } else {
       writeFileSync(config, trust.replace('"trusted"', '"untrusted"'))
       await waitUntil(() => status().includes('--guard-total:0;'), 'untrusted project remained active', logs)
+      assert.match(status(), /--guard-unmatched:1;/)
       assert.match(status(), /--guard-result:1;/)
       assert.equal(readFileSync(calls, 'utf8').trim(), 'ran')
+      const cap = (turn_id, timestamp) => [
+        { type: 'event_msg', timestamp, payload: { type: 'task_started', turn_id } },
+        { type: 'turn_context', timestamp, payload: { ...context.payload, turn_id } },
+        { type: 'response_item', timestamp, payload: { type: 'message', role: 'user', content: '检查教材页' } },
+        { type: 'event_msg', timestamp, payload: { type: 'token_count' } },
+        { type: 'event_msg', timestamp, payload: { type: 'task_complete', turn_id,
+          error: { message: 'Pirten 开发者计划: GPT 当前会话已达 100 轮上限，请新开会话继续。 (HTTP 400, invalid_request_error)' } } },
+      ]
+      const old = [meta, ...cap('before-trust', new Date(Date.now() - 10000).toISOString())]
+      writeRecords(old)
+      writeFileSync(config, trust)
+      await waitUntil(() => status().includes('--guard-ready:1;') && status().includes('--guard-counted:1;'),
+        'trust restoration did not restart monitoring', logs)
+      assert.match(status(), /--guard-unmatched:0;/)
+      assert.equal(readFileSync(calls, 'utf8').trim(), 'ran', 'restoring trust replayed an old error')
+      writeRecords([...old, ...cap('after-trust', new Date().toISOString())])
+      await waitUntil(() => readFileSync(calls, 'utf8').trim().split(/\r?\n/).length === 2,
+        'fresh 100-turn limit did not resume', logs)
+      await delay(2200)
+      assert.deepEqual(readFileSync(calls, 'utf8').trim().split(/\r?\n/), ['ran', 'ran'])
+      const recovery = action => execFileSync(process.env.MAGPIE_PIRTEN_PYTHON || (win ? 'python' : 'python3'),
+        ['-I', join(root, 'pirten-auto.py'), '--trust-recovery', action], { encoding: 'utf8' })
+      assert.match(recovery('on'), /已登记 1 个项目/)
+      await waitUntil(() => status().includes('--guard-trustProtected:1;'), 'trusted roots were not registered', logs)
+      const replacement = 'model = "different"\n'
+      writeFileSync(config, replacement)
+      await waitUntil(() => status().includes('--guard-total:0;'), 'trust loss was not detected', logs)
+      await waitUntil(() => status().includes('--guard-ready:1;') && status().includes('--guard-unmatched:0;'),
+        'automatic trust repair did not restart the listener', logs)
+      assert.ok(readFileSync(config, 'utf8').startsWith(replacement))
+      assert.match(readFileSync(config, 'utf8'), /trust_level = "trusted"/)
+      assert.match(recovery('off'), /已关闭/)
+      await delay(2200)
+      assert.deepEqual(readFileSync(calls, 'utf8').trim().split(/\r?\n/), ['ran', 'ran'])
+      assert.doesNotMatch(status() + logs.join(''), /项目 demo|检查教材页|[a-f0-9]{64}/)
     }
   } finally {
     await turnGuard({}, {})
@@ -208,7 +244,7 @@ async function exerciseWatcher(t, interrupt) {
       else process.env[key] = value
     }
     rmSync(root, { recursive: true, force: true, maxRetries: 10 })
-    assert.deepEqual(results, Array(interrupt ? 3 : 2).fill([0, null]), logs.join('\n'))
+    assert.deepEqual(results, Array(interrupt ? 3 : 4).fill([0, null]), logs.join('\n'))
   }
 }
 
@@ -339,7 +375,7 @@ test('health thresholds use the most urgent signal', () => {
 test('health panel reports 429 retries, exhaustion and pending tools independently of listener readiness', () => {
   const fields = {}
   for (const id of ['health-local', 'health-heading', 'health-time', 'health-turns', 'health-tokens',
-    'health-calls', 'health-pending', 'health-advice', 'health-listener', 'health-result', 'health-resume',
+    'health-calls', 'health-pending', 'health-advice', 'health-listener', 'health-result', 'health-resume', 'health-trust',
     'turn-meter', 'call-meter', 'token-meter', 'pirten-auto', 'enabled-toggle', 'pirten-guard-toggle']) {
     fields[id] = { dataset: {}, checked: true, closest: () => ({ dataset: {} }) }
   }
@@ -440,12 +476,28 @@ test('health panel reports 429 retries, exhaustion and pending tools independent
   assert.match(fields['health-result'].textContent, /上次续接有工具未返回/)
   assert.equal(fields['health-listener'].textContent, '监听就绪 1 / 1')
   assert.equal(fields['health-resume'].dataset.review, 'true')
+  assert.equal(fields['health-trust'].hidden, true)
+  values['--guard-trustProtected'] = '13'
+  render()
+  assert.match(fields['health-listener'].textContent, /信任自动恢复已登记 13 个项目/)
+  delete values['--guard-trustProtected']
+  values['--guard-unmatched'] = '2'
+  render()
+  assert.match(fields['health-trust'].textContent, /2 个项目.*受信任的 Git 根目录/)
+  assert.equal(fields['health-trust'].hidden, false)
+  assert.equal(fields['health-listener'].textContent, '监听就绪 1 / 1')
+  values['--guard-heartbeat'] = '1'
+  render()
+  assert.equal(fields['health-trust'].hidden, true)
+  values['--guard-heartbeat'] = String(Date.now())
   values['--guard-total'] = '0'
   render()
   assert.match(fields['health-listener'].textContent, /等待受信任项目/)
+  assert.equal(fields['health-trust'].hidden, false)
   values['--guard-discovery'] = '2'
   render()
   assert.match(fields['health-listener'].textContent, /信任配置/)
+  assert.equal(fields['health-trust'].hidden, true)
 })
 
 test('server clears the previous count on a new thread and reports 429 retries', async t => {
@@ -487,6 +539,48 @@ test('server clears the previous count on a new thread and reports 429 retries',
     assert.match(css, /--guard-result:15;/)
     assert.ok(logs.some(l => l.includes('触发 429 限流，正在退避自动重试')), logs.join('\n'))
     assert.ok(logs.some(l => l.includes('正在重试续接')), logs.join('\n'))
+  } finally {
+    await isolatedGuard({}, {})
+  }
+})
+
+test('server publishes running status when watcher resumes tracking an active continuation after restart', async t => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'server-running-')))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const project = join(dir, 'proj')
+  mkdirSync(join(project, '.git'), { recursive: true })
+  mkdirSync(join(dir, 'page'))
+  copyFileSync(new URL('server.js', import.meta.url), join(dir, 'server.js'))
+  copyFileSync(new URL('snapshot.js', import.meta.url), join(dir, 'snapshot.js'))
+  copyFileSync(new URL('package.json', import.meta.url), join(dir, 'package.json'))
+  writeFileSync(join(dir, 'pirten-auto.py'), [
+    'import json, sys, time',
+    'sys.stdout.reconfigure(encoding="utf-8", errors="replace")',
+    'if "--discover" in sys.argv:',
+    '    print(json.dumps({"status": 1, "projects": [[' + JSON.stringify(project) + ', 1]]}), flush=True)',
+    '    sys.stdin.read()',
+    '    sys.exit(0)',
+    'print("已开始监听 Pirten 交接。", flush=True)',
+    'print("PIRTEN_COUNT 100000 85 212500 0 400000 84", flush=True)',
+    'print("检测到上次续接会话仍在运行，正在继续跟踪进度。", flush=True)',
+    'time.sleep(0.2)',
+    'print("已核对上次交接，续跑结束。", flush=True)',
+    'sys.stdin.read()',
+  ].join('\n'), 'utf8')
+  const logs = []
+  t.mock.method(console, 'log', (...args) => logs.push(args.join(' ')))
+  t.mock.method(console, 'error', (...args) => logs.push(args.join(' ')))
+  const { default: isolatedGuard } = await import(pathToFileURL(join(dir, 'server.js')).href)
+  try {
+    await isolatedGuard({}, { pirtenAutoEnabled: true, providers: ['pirten'] })
+    await waitUntil(() => logs.some(l => l.includes('仍在运行')), 'expected active continuation status', logs)
+    const runningCss = readFileSync(join(dir, 'page', 'listener.css'), 'utf8')
+    assert.match(runningCss, /--guard-result:6;/)
+    assert.match(runningCss, /--guard-inputLimit:250000;/)
+    assert.match(runningCss, /--guard-assistantTurns:84;/)
+    await waitUntil(() => logs.some(l => l.includes('续跑结束')), 'expected reconciled completion log', logs)
+    const doneCss = readFileSync(join(dir, 'page', 'listener.css'), 'utf8')
+    assert.match(doneCss, /--guard-result:1;/)
   } finally {
     await isolatedGuard({}, {})
   }

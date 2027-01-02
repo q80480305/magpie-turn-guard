@@ -709,12 +709,21 @@ function renderHealth() {
   field("advice").textContent = atLimit
     ? "本地估算已达上限 · 请核对工具结果和已有交接，确认没有自动续跑后再到新会话继续。"
     : available || local ? advice[level] : "显示最近一次显式 Pirten Responses 请求。暂无数据时可查看 Magpie 日志。"
+  const unmatched = read("unmatched")
+  const missingTrust = listenerEnabled() && fresh && read("discovery") === 1 && unmatched > 0
+  field("trust").hidden = !missingTrust
+  field("trust").textContent = missingTrust
+    ? "近 26 小时内有 " + unmatched + " 个项目的监听记录未匹配到受信任的 Git 根目录。这些项目无法自动续接，请核对项目位置和 Codex 信任设置。"
+    : ""
   field("listener").textContent = !listenerEnabled() ? "监听未启用" : !fresh ? "等待监听心跳"
     : read("discovery") === 2 ? "无法读取 Codex 项目信任配置，正在重试"
     : read("discovery") === 3 ? "Python 缺少 TOML 支持，请检查 Python 环境"
     : read("discovery") === 0 ? "正在识别 Codex 项目"
     : read("total") === 0 ? "等待受信任项目的 Pirten 会话"
     : "监听就绪 " + read("ready") + " / " + read("total")
+  if (listenerEnabled() && fresh && read("discovery") === 1 && read("trustProtected") > 0) {
+    field("listener").textContent += " · 信任自动恢复已登记 " + read("trustProtected") + " 个项目"
+  }
   const results = ["暂无交接记录", "续跑完成", "已打开草稿，请核对", "启动失败，检查 CLI 权限", "结果待核对，请检查已有会话",
     "记录损坏或无法读取", "正在启动或续跑", "未匹配完成事件", "监听中断，正在自动重启",
     "已到限，正在应急续接", "已到限，正在等待工具返回，收到结果后自动核对续接", "已到限，任务范围需人工确认",

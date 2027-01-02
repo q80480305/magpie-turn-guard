@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,8 @@ MAX_RETRY_WINDOW = 26 * 3600
 MAX_LOCK_FALLBACKS = 4
 STARTING_STALE_SECONDS = 15 * 60
 CLI_EXIT_GRACE_SECONDS = 30
+DETACH_THREAD_GRACE_SECONDS = 2
+DESKTOP_ORIGINATOR = 'magpie_turn_guard'
 
 
 def use_utf8_stdio():
@@ -97,6 +100,10 @@ def same_project(cwd, project):
 
 def supported_source(meta):
     return meta.get('source') in ('cli', 'vscode', 'exec', 'appServer') and not meta.get('forked_from_id')
+
+
+def desktop_continuation(meta):
+    return meta.get('source') in ('vscode', 'cli') and meta.get('originator') == DESKTOP_ORIGINATOR
 
 
 # Pirten counts assistant turns or calls, independently of local token_count events.
@@ -262,6 +269,8 @@ class Session:
         self.identity = None
         self.provider = None
         self.source = None
+        self.cli_continuation = False
+        self.desktop_continuation = False
         self.turn = self.model = self.effort = None
         self.started = self.finished = self.observed = self.last_activity = 0
         self.calls = self.tokens = self.level = 0
@@ -305,6 +314,8 @@ class Session:
                 if supported_source(meta):
                     self.provider = meta.get('model_provider')
                     self.source = meta.get('source')
+                    self.desktop_continuation = desktop_continuation(meta)
+                    self.cli_continuation = self.source == 'exec' or self.desktop_continuation
                 self.offset = stream.tell()
             for line in stream:
                 if not line.endswith(b'\n'):
@@ -512,7 +523,15 @@ class Session:
         if self.from_handoff and not self.requests and current and current[0] <= self.started:
             if history and history.get(current[1]) in ('completed', 'uncertain', 'starting', 'retrying'):
                 return 9, PROMPT
-        if (not self.requests or (len(self.requests) == self.request_count and not self.retried)
+        # A managed desktop continuation may hit the provider cap during an
+        # internal follow-up task without receiving a fresh user message. Its
+        # inherited prompt already authorizes the same unfinished task, so the
+        # equality check must not strand that continuation at `uncertain`.
+        # Ordinary sessions still require progress after the current task to
+        # avoid replaying a request that may already have run.
+        managed_continuation = self.desktop_continuation and self.inherited and self.calls > 0
+        if (not self.requests
+                or (len(self.requests) == self.request_count and not self.retried and not managed_continuation)
                 or sum(map(len, self.requests)) > 900):
             return 11, None
         return 9, recovery_prompt(self.calls, self.requests)
@@ -574,7 +593,7 @@ def changed_sessions(root, project, cache, since):
     return found
 
 
-def trusted_projects(home):
+def parse_config(data):
     # Magpie may use Python 3.9/3.10, before tomllib joined the standard library.
     try:
         import tomllib
@@ -583,13 +602,17 @@ def trusted_projects(home):
             import tomli as tomllib
         except ImportError:
             from pip._vendor import tomli as tomllib
+    parsed = tomllib.loads(data.decode('utf-8-sig'))
+    if not isinstance(parsed.get('projects', {}), dict):
+        raise ValueError('invalid Codex projects')
+    return parsed
+
+
+def trusted_projects(home):
     try:
-        text = (home / 'config.toml').read_text(encoding='utf-8-sig')
-        projects = tomllib.loads(text).get('projects', {})
+        projects = parse_config((home / 'config.toml').read_bytes()).get('projects', {})
     except FileNotFoundError:
         return set()
-    if not isinstance(projects, dict):
-        raise ValueError('invalid Codex projects')
     trusted, excluded = set(), set()
     for raw, settings in projects.items():
         path = Path(raw)
@@ -607,6 +630,185 @@ def trusted_projects(home):
         else:
             excluded.add(project)
     return trusted - excluded
+
+
+def owned_entry(path, directory=False, private=False):
+    info = path.lstat()
+    if not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+        raise ValueError('unexpected file type')
+    if os.name == 'posix' and (info.st_uid != os.getuid() or info.st_mode & (0o077 if private else 0o022)):
+        raise ValueError('unsafe owner or permissions')
+    return info
+
+
+def trust_identity(raw):
+    """Pin the original directory and Git marker, never infer trust from a session."""
+    project = Path(raw)
+    if (not project.is_absolute() or project == project.parent or project == Path.home()
+            or project.resolve(strict=True) != project or not project.is_dir()):
+        raise ValueError('invalid project root')
+    def identity(info):
+        if not info.st_ino:
+            raise ValueError('no stable file identity')
+        birth = getattr(info, 'st_birthtime_ns', int(getattr(info, 'st_birthtime', 0) * 1e9))
+        return [info.st_dev, info.st_ino, birth]
+    root = identity(owned_entry(project, directory=True))
+    marker = project / '.git'
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        return [root, None]
+    is_dir = stat.S_ISDIR(info.st_mode)
+    info = owned_entry(marker, directory=is_dir)
+    return [root, identity(info) + ([] if is_dir else [info.st_mtime_ns, info.st_size])]
+
+
+def trust_decisions(projects):
+    # Any non-trusted entry, including an alias, overrides the saved grant.
+    grants, blocked = {}, set()
+    for raw, settings in projects.items():
+        path = Path(raw)
+        if not path.is_absolute():
+            continue
+        resolved = path.resolve()
+        if isinstance(settings, dict) and settings.get('trust_level') == 'trusted':
+            grants[raw] = resolved
+        else:
+            blocked.add(path)
+            blocked.add(resolved)
+    return grants, blocked
+
+
+class TrustRecovery:
+    """Opt-in, local allowlist. The discovery process is the sole repair writer."""
+    def __init__(self, home):
+        self.home = home
+        self.state = home / 'magpie-turn-guard'
+        self.path = self.state / 'trust-recovery.json'
+        self.config = home / 'config.toml'
+        self.pending = None
+
+    def read(self):
+        owned_entry(self.state, directory=True, private=True)
+        if owned_entry(self.path, private=True).st_size > 1048576:
+            raise ValueError('oversized trust file')
+        data = json.loads(self.path.read_bytes())
+        if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('projects'), dict):
+            raise ValueError('invalid trust file')
+        return data['projects']
+
+    def save(self, entries):
+        write_json_atomic(self.path, {'version': 1, 'projects': entries})
+
+    def locked(self):
+        owned_entry(self.home, directory=True)
+        owned_entry(self.state, directory=True, private=True)
+        path = self.state / 'trust-recovery.lock'
+        if path.is_symlink():
+            raise ValueError('invalid lock')
+        stream = path.open('a+b')
+        try:
+            lock_file(stream)
+            return stream
+        except Exception:
+            stream.close()
+            raise
+
+    def configure(self, action):
+        if action == 'status':
+            if not self.path.exists():
+                print('项目信任自动恢复未开启。')
+            else:
+                print(f'项目信任自动恢复已开启，已登记 {len(self.read())} 个项目。')
+            return
+        self.state.mkdir(mode=0o700, exist_ok=True)
+        with self.locked():
+            if action == 'off':
+                self.path.unlink(missing_ok=True)
+                print('项目信任自动恢复已关闭，Codex 配置未更改。')
+                return
+            if action != 'on' or self.path.is_symlink():
+                raise ValueError('invalid trust recovery option')
+            owned_entry(self.config)
+            config = self.config.read_bytes()
+            grants, blocked = trust_decisions(parse_config(config).get('projects', {}))
+            entries = {}
+            for raw, project in grants.items():
+                if project in blocked or project != Path(raw):
+                    continue
+                try:
+                    entries[raw] = trust_identity(raw)
+                except (OSError, ValueError, RuntimeError):
+                    continue
+            if not entries or self.config.read_bytes() != config:
+                raise ValueError('no stable trusted projects')
+            self.save(entries)
+            print(f'项目信任自动恢复已开启，已登记 {len(entries)} 个项目。')
+
+    def poll(self):
+        if not self.path.exists():
+            self.pending = None
+            return 0
+        try:
+            with self.locked():
+                entries = self.read()
+                info = owned_entry(self.config)
+                original = self.config.read_bytes()
+                config = parse_config(original)
+                if not config:
+                    raise ValueError('empty config')
+                projects = config.get('projects', {})
+                grants, blocked = trust_decisions(projects)
+                retained = {k: v for k, v in entries.items() if Path(k) not in blocked}
+                if len(retained) != len(entries):
+                    # Forget an observed revocation even if the next profile omits it.
+                    self.save(retained)
+                missing = set(map(Path, retained)) - set(grants.values())
+                fingerprint = (info.st_dev, info.st_ino, info.st_mtime_ns, hashlib.sha256(original).digest(),
+                               hashlib.sha256(self.path.read_bytes()).digest())
+                previous = self.pending
+                self.pending = fingerprint if missing else None
+                if missing and previous == fingerprint:
+                    additions = {}
+                    for raw, expected in retained.items():
+                        if Path(raw) not in missing or raw in projects:
+                            continue
+                        try:
+                            if trust_identity(raw) == expected:
+                                additions[raw] = {'trust_level': 'trusted'}
+                        except (OSError, ValueError, RuntimeError):
+                            continue
+                    if additions:
+                        self.restore(original, config, additions, info)
+                        self.pending = None
+                return len(retained)
+        except (OSError, ValueError, ImportError, RuntimeError):
+            self.pending = None
+            return -1
+
+    def restore(self, original, config, additions, info):
+        newline = '\r\n' if b'\r\n' in original else '\n'
+        extra = ''.join(f'{newline}[projects.{json.dumps(raw, ensure_ascii=False)}]{newline}'
+                        f'trust_level = "trusted"{newline}' for raw in additions)
+        updated = original + extra.encode('utf-8')
+        expected = {**config, 'projects': {**config.get('projects', {}), **additions}}
+        if parse_config(updated) != expected:
+            raise ValueError('unexpected configuration change')
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.home, prefix='.trust-', delete=False) as out:
+                temp = Path(out.name)
+                out.write(updated)
+                out.flush()
+                os.fsync(out.fileno())
+            current = owned_entry(self.config)
+            if ((info.st_dev, info.st_ino, info.st_mtime_ns) != (current.st_dev, current.st_ino, current.st_mtime_ns)
+                    or self.config.read_bytes() != original):
+                return
+            os.replace(temp, self.config)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
 
 
 class ProjectRoute:
@@ -696,21 +898,58 @@ def discover_projects(home, trusted, cache, now):
     return selected
 
 
+def unmatched_watchers(home, trusted, selected, seen, now):
+    """Report missing trust without opening untrusted projects or granting access."""
+    # A config replacement can drop every project, even across a host restart.
+    # Only remember opaque project keys. A lock can predate its current watcher.
+    cutoff = now - MAX_RETRY_WINDOW
+    for project in selected:
+        seen[project_key(project)] = now
+    state = home / 'magpie-turn-guard'
+    try:
+        if not state.is_symlink():
+            for path in state.iterdir():
+                match = re.fullmatch(r'([0-9a-f]{64})(?:\.(?:retry\.)?json)?', path.name)
+                if not match:
+                    continue
+                try:
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    modified = path.stat().st_mtime
+                except OSError:
+                    continue
+                if cutoff < modified <= now:
+                    key = match[1]
+                    seen[key] = max(seen.get(key, 0), modified)
+    except OSError:
+        pass  # A missing state directory must not interrupt project discovery.
+    for key in list(seen):
+        if seen[key] <= cutoff:
+            del seen[key]
+    return len(seen.keys() - {project_key(project) for project in trusted})
+
+
 def discover(home, enabled_ms):
     disconnected = watch_stdin()
+    recovery = TrustRecovery(home)
     cache = {}
+    seen = {}
     trusted_since = {}
     previous = None
     while not disconnected(0):
         try:
+            protected = recovery.poll()
             trusted = trusted_projects(home)
             if trusted != trusted_since.keys():
                 cache.clear()
                 # Include handoffs between polls, but only after trust and activation.
                 changed_ms = (home / 'config.toml').stat().st_mtime_ns // 1_000_000 if trusted else 0
                 trusted_since = {p: trusted_since.get(p, max(enabled_ms, changed_ms)) for p in trusted}
-            selected = discover_projects(home, trusted, cache, time.time()) if trusted else set()
-            snapshot = {'status': 1, 'projects': [[str(p), trusted_since[p]] for p in sorted(selected)]}
+            now = time.time()
+            selected = discover_projects(home, trusted, cache, now) if trusted else set()
+            snapshot = {'status': 1, 'protected': protected,
+                        'projects': [[str(p), trusted_since[p]] for p in sorted(selected)],
+                        'unmatched': unmatched_watchers(home, trusted, selected, seen, now)}
         except (OSError, ValueError, ImportError) as exc:
             trusted_since.clear()
             cache.clear()
@@ -727,17 +966,24 @@ def running_path(state_path):
     return state_path.with_suffix('.running.json')
 
 
-def starting_thread(state_path, digest, recent, started):
+def read_running_meta(state_path, digest):
     path = running_path(state_path)
     try:
-        if path.is_symlink() or path.stat().st_size > 512:
+        if path.is_symlink() or path.stat().st_size > 16384:
             return None
         saved = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return None
     if not isinstance(saved, dict) or saved.get('digest') != digest or not valid_thread_id(saved.get('thread_id')):
         return None
-    matches = [s for s in recent if s.session_id == saved['thread_id'] and s.source == 'exec'
+    return saved
+
+
+def starting_thread(state_path, digest, recent, started):
+    saved = read_running_meta(state_path, digest)
+    if saved is None:
+        return None
+    matches = [s for s in recent if s.session_id == saved['thread_id'] and s.cli_continuation
                and s.complete and s.model and (s.from_handoff or s.inherited) and s.started >= started - 1
                and not (s.unsafe or s.stopped or s.mixed or s.manual_input)]
     if len(matches) != 1:
@@ -749,7 +995,7 @@ def starting_thread(state_path, digest, recent, started):
     return child
 
 
-def reconcile_starting(state_path, history, recent, now, show=False):
+def reconcile_starting(state_path, history, recent, now, show=False, allow_rate_limit=False):
     """Only the lock owner can reconcile work left behind by a previous watcher."""
     pending = [digest for digest, status in history.items() if status == 'starting']
     if not pending:
@@ -758,18 +1004,19 @@ def reconcile_starting(state_path, history, recent, now, show=False):
     child = starting_thread(state_path, pending[0], recent, started) if len(pending) == 1 else None
     if child and (child.succeeded or child.limited) and not child.pending and unchanged(child):
         record_status(state_path, history, pending[0], 'completed')
-        if child.limited:
-            return child
         if show:
             show_thread(child.session_id)
-        print('已核对上次交接，续跑结束。', flush=True)
+        if not child.limited:
+            print('已核对上次交接，续跑结束。', flush=True)
+        return child
+    if allow_rate_limit and child and child.rate_limited and not child.pending and unchanged(child):
         return child
     if now - started < STARTING_STALE_SECONDS or any(
             s.active and now - s.last_activity < STARTING_STALE_SECONDS for s in recent):
         return None
     for digest in pending:
         record_status(state_path, history, digest, 'uncertain')
-    if any(s.source == 'exec' and (s.inherited or s.from_handoff) and s.pending
+    if any(s.cli_continuation and (s.inherited or s.from_handoff) and s.pending
            and s.started >= started - 1 for s in recent):
         print('PIRTEN_RESULT 16', flush=True)
     else:
@@ -854,7 +1101,7 @@ def show_thread(thread_id):
                        timeout=10, check=True)
         return True
     except (OSError, subprocess.SubprocessError):
-        print("桌面打开失败，CLI 仍在运行，请勿重复发送。", flush=True)
+        print("桌面打开失败，请按会话 ID 核对进度，避免重复发送。", flush=True)
         return False
 
 
@@ -864,6 +1111,10 @@ class SessionLimit(Exception):
 
 class LaunchFailed(OSError):
     """Popen failed before the CLI could accept a task."""
+
+    def __init__(self, prepared_thread=None):
+        super().__init__('Codex 进程未能启动。')
+        self.prepared_thread = prepared_thread
 
 
 class RateLimit(Exception):
@@ -892,6 +1143,14 @@ class LaunchUncertain(SystemExit):
         self.thread_id = thread_id
         self.opened = opened
         self.non_transient = non_transient
+
+
+class WatcherDisconnected(Exception):
+    """Host closed the watcher pipe while a detached continuation CLI is still running."""
+
+    def __init__(self, launched=True):
+        super().__init__('watcher_disconnected')
+        self.launched = launched
 
 
 def should_show_thread(event):
@@ -927,7 +1186,55 @@ def read_pipe(fd):
     return os.read(fd, 65536) if ready else None
 
 
-def cli_lines(process, stream):
+def close_detached_streams(fds=(), readers=(), paths=()):
+    """Close handles before unlinking so Windows can remove temporary stream files."""
+    for reader in readers:
+        if reader is not None:
+            try:
+                reader.close()
+            except OSError:
+                pass
+    for fd in fds:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def open_detached_streams():
+    """Back managed CLI stdout/stderr with private files so watcher exit never triggers SIGPIPE."""
+    if sys.platform == 'win32':
+        cutoff = time.time() - 3600
+        temp_dir = Path(tempfile.gettempdir())
+        for pattern in ('magpie-turn-guard-*.out', 'magpie-turn-guard-*.err'):
+            for stale in temp_dir.glob(pattern):
+                try:
+                    if not stale.is_symlink() and stale.is_file() and stale.stat().st_mtime < cutoff:
+                        stale.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    paths = []
+    writers = []
+    readers = []
+    try:
+        for suffix in ('.out', '.err'):
+            fd, name = tempfile.mkstemp(prefix='magpie-turn-guard-', suffix=suffix)
+            writers.append(fd)
+            paths.append(Path(name))
+            readers.append(open(name, 'rb'))
+    except OSError:
+        close_detached_streams(writers, readers, paths)
+        raise
+    return writers[0], writers[1], readers[0], readers[1], paths
+
+
+def cli_lines(process, stream, regular_file=False, stop=None):
     """Read JSONL or diagnostics without waiting for descendants to close the pipe."""
     try:
         fd = stream.fileno()
@@ -936,23 +1243,59 @@ def cli_lines(process, stream):
     if not isinstance(fd, int):
         # In-memory text streams already yield complete lines.
         if hasattr(stream, '__iter__'):
-            yield from stream
+            for line in stream:
+                if stop is not None and stop.is_set():
+                    return
+                yield line
         return
 
     pending = bytearray()
     drain_until = None
+    exit_size = 0
     while True:
+        if stop is not None and stop.is_set():
+            return
         # Drain queued bytes after exit, even if another writer keeps the pipe busy.
         if drain_until is None and process.poll() is not None:
             drain_until = time.monotonic() + 1
+            if regular_file:
+                try:
+                    exit_size = os.fstat(fd).st_size
+                except OSError:
+                    exit_size = 0
         if drain_until is not None and time.monotonic() >= drain_until:
-            break
-        chunk = read_pipe(fd)
-        if chunk == b'' or (chunk is None and drain_until is not None):
-            break
-        if chunk is None:
-            yield None
-            continue
+            if regular_file:
+                try:
+                    pos = os.lseek(fd, 0, os.SEEK_CUR)
+                except OSError:
+                    pos = exit_size
+                if pos >= exit_size:
+                    break
+            else:
+                break
+        if regular_file:
+            chunk = os.read(fd, 65536)
+            if chunk == b'':
+                if process.poll() is not None:
+                    # Re-read once after observing exit to catch the final flushed write.
+                    chunk = os.read(fd, 65536)
+                    if chunk == b'':
+                        break
+                else:
+                    if stop is not None:
+                        if stop.wait(0.1):
+                            return
+                    else:
+                        time.sleep(0.1)
+                    yield None
+                    continue
+        else:
+            chunk = read_pipe(fd)
+            if chunk == b'' or (chunk is None and drain_until is not None):
+                break
+            if chunk is None:
+                yield None
+                continue
         parts = chunk.split(b'\n')
         for part in parts[:-1]:
             pending.extend(part)
@@ -965,15 +1308,16 @@ def cli_lines(process, stream):
         yield pending.decode('utf-8', errors='replace')
 
 
-def drain_stderr(process, mirror=False):
+def drain_stderr(process, mirror=False, stream=None, regular_file=False, stop=None):
     signals = {"thread_locked": False}
-    stream = getattr(process, 'stderr', None)
+    if stream is None:
+        stream = getattr(process, 'stderr', None)
     if stream is None:
         return None, signals
 
     def reader():
         try:
-            for line in cli_lines(process, stream):
+            for line in cli_lines(process, stream, regular_file=regular_file, stop=stop):
                 if line is None:
                     continue
                 if THREAD_LOCKED.search(line):
@@ -1013,6 +1357,97 @@ def stop_process(process):
     return sent
 
 
+def desktop_project_id(request, project):
+    """Only attach a new thread when exactly one Codex project owns this root."""
+    matches = set()
+    params = {'limit': 100}
+    while True:
+        page = request('project/list', params)
+        for item in page['data']:
+            if any(same_project(root['path'], project) for root in item['roots']):
+                matches.add(item['id'])
+                if len(matches) > 1:
+                    return None
+        cursor = page.get('nextCursor')
+        if not cursor:
+            return next(iter(matches), None)
+        if cursor == params.get('cursor'):
+            raise ValueError('Repeated project cursor')
+        params = {'limit': 100, 'cursor': cursor}
+
+
+def create_desktop_thread(process, project, provider, model):
+    # Local app-server creates interactive threads. Plain exec threads are filtered
+    # out of the default desktop list. Never send a task through this connection.
+    lines = cli_lines(process, process.stdout)
+    deadline = time.monotonic() + 10
+    request_id = 0
+
+    def send(message):
+        process.stdin.write(json.dumps(message) + '\n')
+        process.stdin.flush()
+
+    def request(method, params):
+        nonlocal request_id
+        request_id += 1
+        send({'id': request_id, 'method': method, 'params': params})
+        for line in lines:
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Codex app-server timeout')
+            if line is None:
+                continue
+            reply = json.loads(line)
+            if 'method' in reply or reply.get('id') != request_id:
+                continue
+            # Older app-servers can create interactive threads without the projects API.
+            if method == 'project/list' and (reply.get('error') or {}).get('code') == -32601:
+                return {'data': []}
+            if not isinstance(reply.get('result'), dict):
+                raise ValueError('Codex app-server rejected request')
+            return reply['result']
+        raise EOFError('Codex app-server closed')
+
+    request('initialize', {'clientInfo': {'name': DESKTOP_ORIGINATOR, 'version': '1'},
+                           'capabilities': {'experimentalApi': True}})
+    send({'method': 'initialized'})
+    project_id = desktop_project_id(request, project)
+    params = {'cwd': str(project), 'modelProvider': provider, 'model': model,
+              'sandbox': 'workspace-write', 'approvalPolicy': 'on-request', 'approvalsReviewer': 'user'}
+    if project_id:
+        params['projectId'] = project_id
+    started = request('thread/start', params)
+    thread = started['thread']
+    thread_id = thread['id']
+    if (not valid_thread_id(thread_id) or not same_project(thread.get('cwd'), project)
+            or not desktop_continuation(thread) or started.get('model') != model
+            or thread.get('modelProvider') != provider or thread.get('projectId') != project_id
+            or thread.get('ephemeral') or thread.get('turns') != [] or thread.get('forkedFromId')
+            or thread.get('parentThreadId') or thread.get('attachedToThreadId')):
+        raise ValueError('Unexpected desktop thread')
+    # Naming persists the otherwise empty thread so exec resume can take its writer lock.
+    name = datetime.now().strftime('交接续跑 · %m-%d %H:%M:%S')
+    request('thread/name/set', {'threadId': thread_id, 'name': name})
+    return thread_id
+
+
+def prepare_desktop_thread(binary, project, provider, model):
+    try:
+        with subprocess.Popen([binary, 'app-server', '--stdio'], cwd=project, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                              encoding='utf-8', errors='replace') as process:
+            try:
+                return create_desktop_thread(process, Path(project), provider, model)
+            finally:
+                # Release the writer before the single CLI task is allowed to start.
+                try:
+                    process.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    stop_process(process)
+    except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        print('Codex 桌面会话预建不可用，将由 CLI 创建会话。可按会话 ID 查看进度。', flush=True)
+        return None
+
+
 def follow_cli_progress(sessions, project, thread_id, child):
     # The main watcher is blocked in launch until the CLI exits. Only follow its registered thread.
     try:
@@ -1026,7 +1461,7 @@ def follow_cli_progress(sessions, project, thread_id, child):
         elif not safe_relpath(sessions, child.path):
             return None
         child.read()
-        if child.complete and child.session_id == thread_id and child.source == 'exec' and child.model and child.metrics_at:
+        if child.complete and child.session_id == thread_id and child.cli_continuation and child.model and child.metrics_at:
             progress(child)
         return child
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
@@ -1035,30 +1470,93 @@ def follow_cli_progress(sessions, project, thread_id, child):
 
 
 def launch(binary, project, provider, model, effort=None, managed=False, show=False, recovery=None,
-           resume_thread=None, already_opened=False, on_thread=None, sessions=None):
-    if resume_thread is not None and not valid_thread_id(resume_thread):
+           resume_thread=None, already_opened=False, on_thread=None, sessions=None, prepared_thread=None,
+           host_disconnected=None):
+    if any(value is not None and not valid_thread_id(value) for value in (resume_thread, prepared_thread)):
         raise ValueError("invalid thread_id")
+    detached = bool(managed)
+
+    def is_pipe_closed(exc):
+        return isinstance(exc, BrokenPipeError) or (isinstance(exc, OSError) and exc.errno == errno.EPIPE)
+
+    def emit_before_launch(*args):
+        try:
+            print(*args, flush=True)
+        except OSError as exc:
+            if detached and is_pipe_closed(exc):
+                raise WatcherDisconnected(launched=False) from exc
+            raise
+
     command = [binary, "exec", "--cd", str(project), "--sandbox", "workspace-write",
                "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
                "--model", model, "--json"]
     if effort:
         command.extend(["--effort", effort])
+    if detached and host_disconnected is not None and host_disconnected(0):
+        raise WatcherDisconnected(launched=False)
     if resume_thread:
         stdin_text = recovery or RETRY_PROMPT
-        command.extend(["resume", resume_thread, "-"])
-        print("触发限流后正在重试续接，继续使用原 Codex CLI 会话。", flush=True)
+        emit_before_launch("触发限流后正在重试续接，继续使用原 Codex CLI 会话。")
     else:
-        stdin_text = recovery
+        emit_before_launch("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。")
+        if show and not prepared_thread:
+            prepared_thread = prepare_desktop_thread(binary, project, provider, model)
+            if detached and host_disconnected is not None and host_disconnected(0):
+                raise WatcherDisconnected(launched=False)
+        stdin_text = recovery or (PROMPT if prepared_thread else None)
+    expected_thread = resume_thread or prepared_thread
+    if expected_thread:
+        command.extend(["resume", expected_thread, "-"])
+    else:
         command.append("-" if stdin_text else PROMPT)
-        print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
+    out_fd = err_fd = None
+    out_reader = err_reader = None
+    stream_paths = []
+    popen_kwargs = {}
+    if detached:
+        try:
+            out_fd, err_fd, out_reader, err_reader, stream_paths = open_detached_streams()
+        except OSError as exc:
+            raise LaunchFailed(prepared_thread) from exc
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
     try:
         child = subprocess.Popen(command, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                 encoding="utf-8", errors="replace")
-    except OSError as exc:
-        raise LaunchFailed("Codex 进程未能启动。") from exc
-    with child as process:
-        stderr_thread, stderr_signals = drain_stderr(process, mirror=not managed)
+                                 stdout=out_fd if detached else subprocess.PIPE,
+                                 stderr=err_fd if detached else subprocess.PIPE,
+                                 text=True, encoding="utf-8", errors="replace", **popen_kwargs)
+    except Exception as exc:
+        close_detached_streams((out_fd, err_fd), (out_reader, err_reader), stream_paths)
+        if isinstance(exc, OSError):
+            raise LaunchFailed(prepared_thread) from exc
+        raise
+    close_detached_streams((out_fd, err_fd), (), stream_paths if sys.platform != "win32" else ())
+    process = None
+    detached_exit = False
+    stop_stderr = threading.Event()
+    stderr_thread = None
+    try:
+        process = child.__enter__()
+
+        def emit_live(*args):
+            nonlocal detached_exit
+            try:
+                print(*args, flush=True)
+            except OSError as exc:
+                if detached and is_pipe_closed(exc):
+                    if process.poll() is None:
+                        detached_exit = True
+                        raise WatcherDisconnected(launched=True) from exc
+                    return
+                raise
+
+        use_detached_streams = detached and process.stdout is None and process.stderr is None
+        stdout_stream = out_reader if use_detached_streams else process.stdout
+        stderr_stream = err_reader if use_detached_streams else process.stderr
+        stderr_thread, stderr_signals = drain_stderr(
+            process, mirror=not managed, stream=stderr_stream, regular_file=use_detached_streams, stop=stop_stderr)
         if stdin_text:
             try:
                 with process.stdin:
@@ -1071,15 +1569,27 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         saw_turn_started = False
         last_error = None
         turn_failed_error = None
-        thread_id = resume_thread
+        thread_id = expected_thread
+        thread_started = False
+        thread_mismatch = False
         opened = already_opened
-        show_progress = show and not opened
+        show_progress = show and not opened and not prepared_thread
         exit_deadline = None
+        detach_deadline = None
         tracked = None
         next_poll = 0
-        for line in cli_lines(process, process.stdout):
+        for line in cli_lines(process, stdout_stream, regular_file=use_detached_streams):
             if exit_deadline is not None and time.monotonic() >= exit_deadline:
                 break
+            if detached and host_disconnected is not None and process.poll() is None and host_disconnected(0):
+                if thread_started:
+                    detached_exit = True
+                    raise WatcherDisconnected(launched=True)
+                if detach_deadline is None:
+                    detach_deadline = time.monotonic() + DETACH_THREAD_GRACE_SECONDS
+                elif time.monotonic() >= detach_deadline:
+                    detached_exit = True
+                    raise WatcherDisconnected(launched=True)
             if managed and sessions and not completed and valid_thread_id(thread_id) and time.monotonic() >= next_poll:
                 tracked = follow_cli_progress(sessions, project, thread_id, tracked)
                 next_poll = time.monotonic() + 2
@@ -1093,17 +1603,36 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                 continue
             etype = event.get("type")
             if etype == "thread.started":
-                if not thread_id:
-                    thread_id = event.get("thread_id")
-                    print("新会话", thread_id, flush=True)
-                if on_thread and valid_thread_id(thread_id) and event.get("thread_id") == thread_id:
+                started_id = event.get("thread_id")
+                if thread_id and started_id != thread_id:
+                    thread_mismatch = True
+                    show_progress = False
+                if thread_mismatch or thread_started or not valid_thread_id(started_id):
+                    continue
+                thread_started = True
+                thread_id = started_id
+                if on_thread:
                     on_thread(thread_id)
+                if not resume_thread:
+                    emit_live("新会话", thread_id)
+                # The host can close its pipe from inside on_thread after it has
+                # received the identifier. Detach immediately instead of waiting
+                # for the next stdout poll, which can be delayed by a quiet CLI.
+                if host_disconnected is not None and host_disconnected(0) and process.poll() is None:
+                    detached_exit = True
+                    raise WatcherDisconnected(launched=True)
+                if detach_deadline is not None and process.poll() is None:
+                    detached_exit = True
+                    raise WatcherDisconnected(launched=True)
             progress_item = should_show_thread(event)
             if etype in ("turn.started", "turn.failed", "turn.completed") or progress_item:
                 saw_turn_started = True
             if show_progress and thread_id and progress_item:
                 show_progress = False
-                opened = show_thread(thread_id)
+                # Older clients support opening during execution. A deep link on a
+                # single-writer client tries to resume and fails while exec is active.
+                if not sessions or not (sessions.parent / 'thread-writer-locks' / (thread_id + '.lock')).exists():
+                    opened = show_thread(thread_id)
             if etype == "item.completed" and not managed:
                 item = event.get("item")
                 if isinstance(item, dict) and item.get("type") == "agent_message":
@@ -1124,7 +1653,7 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
             try:
                 code = process.wait(timeout=max(0, exit_deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
-                print("Codex 已报告完成，正在结束超时未退出的 CLI。", flush=True)
+                emit_live("Codex 已报告完成，正在结束超时未退出的 CLI。")
                 stopped = stop_process(process)
                 code = process.wait()
                 if stopped:
@@ -1133,7 +1662,12 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
             code = process.wait()
         if stderr_thread is not None:
             stderr_thread.join(timeout=1)
+        if thread_mismatch:
+            raise LaunchUncertain("Codex 返回的会话与指定的续接会话不一致，请核对进度。")
         final_error = turn_failed_error if turn_failed_error is not None else last_error
+        # A capped continuation also needs to appear before the watcher chains to the next one.
+        if show and thread_id and (limited or (completed and not code)):
+            show_thread(thread_id)
         if limited and not completed:
             raise SessionLimit()
         if not completed and rate_limit_error(final_error):
@@ -1146,9 +1680,21 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         if code or not completed:
             raise LaunchUncertain("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。",
                                   thread_id=thread_id, opened=opened, non_transient=non_transient_error(final_error))
-        # The desktop may have been unable to load the thread while exec held its writer lock.
-        if show and thread_id:
-            show_thread(thread_id)
+    finally:
+        stop_stderr.set()
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=1)
+        if detached_exit:
+            if process is not None:
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+        elif process is not None:
+            child.__exit__(*sys.exc_info())
+        close_detached_streams((), (out_reader, err_reader), stream_paths)
 
 
 def watch_stdin():
@@ -1369,6 +1915,21 @@ def valid_relpath_value(value):
             and not value.startswith("/") and "\\" not in value and ".." not in Path(value).parts)
 
 
+def valid_abandoned_threads(abandoned):
+    if not isinstance(abandoned, list) or len(abandoned) > MAX_LOCK_FALLBACKS:
+        return False
+    for entry in abandoned:
+        if not isinstance(entry, dict):
+            return False
+        if not valid_thread_id(entry.get("id")):
+            return False
+        if entry.get("relpath") is not None and not valid_relpath_value(entry.get("relpath")):
+            return False
+        if not valid_thread_snapshot(entry.get("state")):
+            return False
+    return True
+
+
 def load_retry(path):
     if path.is_symlink():
         raise ValueError("invalid retry state path")
@@ -1430,17 +1991,8 @@ def load_retry(path):
         raise ValueError("invalid retry opened flag")
     abandoned = data.get("abandoned_threads")
     if abandoned is not None:
-        if not isinstance(abandoned, list) or len(abandoned) > MAX_LOCK_FALLBACKS:
+        if not valid_abandoned_threads(abandoned):
             raise ValueError("invalid retry abandoned_threads")
-        for entry in abandoned:
-            if not isinstance(entry, dict):
-                raise ValueError("invalid retry abandoned thread entry")
-            if not valid_thread_id(entry.get("id")):
-                raise ValueError("invalid retry abandoned thread id")
-            if entry.get("relpath") is not None and not valid_relpath_value(entry.get("relpath")):
-                raise ValueError("invalid retry abandoned thread relpath")
-            if not valid_thread_snapshot(entry.get("state")):
-                raise ValueError("invalid retry abandoned thread state")
     return data
 
 
@@ -1672,7 +2224,8 @@ def prepare_locked_thread_fallback(retry, sessions, project, target, history, de
 
 
 def resume_once(path, history, current, project, binary, candidate, managed, desktop, show, disconnected,
-                recovery=None, session=None, sessions=None, retry_path=None, retry=None, kind=None):
+                recovery=None, session=None, sessions=None, retry_path=None, retry=None, kind=None,
+                host_disconnected=None):
     digest = current[1]
     if retry is None:
         waiting = managed and kind == 'limit' and history.get(digest) == 'waiting_tools'
@@ -1683,14 +2236,55 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
     retry_file = retry_path or default_retry_path(path)
     entry_kind = retry["kind"] if retry else (kind or ("limit" if recovery else "handoff"))
     resume_thread = retry.get("thread_id") if retry else None
+    prepared_thread = None
     locked_fallback_used = False
     launch_failures = 0
 
     def remember_thread(thread_id):
+        payload = {'digest': digest, 'thread_id': thread_id, 'kind': entry_kind}
+        source_id = retry.get('source_session_id') if retry else (session.session_id if session else '')
+        if isinstance(source_id, str) and source_id:
+            payload['source_session_id'] = source_id
+        source_rel = retry.get('source_relpath') if retry else (
+            safe_relpath(sessions, session.path) if session and sessions else None)
+        if source_rel:
+            payload['source_relpath'] = source_rel
+        source_state = retry.get('source_state') if retry else (
+            thread_snapshot(session.path, session) if session else None)
+        if valid_thread_snapshot(source_state):
+            payload['source_state'] = source_state
+        if entry_kind == 'handoff':
+            handoff_mtime = retry.get('handoff_mtime') if retry else current[0]
+            if valid_number(handoff_mtime):
+                payload['handoff_mtime'] = handoff_mtime
+            reply_iter = retry.get('reply_iteration') if retry else getattr(session, 'reply_iteration', None)
+            if isinstance(reply_iter, str) and re.fullmatch(r'[0-9]{1,6}', reply_iter):
+                payload['reply_iteration'] = reply_iter
+        guard_since = retry.get('guard_since') if retry else (
+            session.started if (entry_kind == 'limit' and session) else (
+                session.finished if session else current[0]))
+        if valid_number(guard_since):
+            payload['guard_since'] = guard_since
+        payload['opened'] = bool((retry and retry.get('opened')) or show)
+        if retry:
+            attempts = retry.get('attempts')
+            if isinstance(attempts, int) and not isinstance(attempts, bool) and 1 <= attempts <= 1000:
+                payload['attempts'] = attempts
+            if valid_number(retry.get('first_failed_at')):
+                payload['first_failed_at'] = retry['first_failed_at']
+            thread_calls = retry.get('thread_calls')
+            if isinstance(thread_calls, int) and not isinstance(thread_calls, bool) and thread_calls >= 0:
+                payload['thread_calls'] = thread_calls
+            abandoned = retry.get('abandoned_threads')
+            if abandoned and valid_abandoned_threads(abandoned):
+                payload['abandoned_threads'] = abandoned
         try:
-            write_json_atomic(running_path(path), {'digest': digest, 'thread_id': thread_id})
+            write_json_atomic(running_path(path), payload)
         except OSError:
-            print('无法保存续接会话标记，CLI 仍在运行。', flush=True)
+            try:
+                print('无法保存续接会话标记，CLI 仍在运行。', flush=True)
+            except OSError:
+                pass
 
     while True:
         if entry_kind == 'handoff' and not resume_thread:
@@ -1706,6 +2300,10 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
             reply_iteration = retry.get('reply_iteration') if retry else getattr(session, 'reply_iteration', None)
             prompt = handoff_prompt(document, reply_iteration)
             recovery = prompt if prompt != PROMPT else None
+        if managed and host_disconnected is not None and host_disconnected(0):
+            return retry
+        prev_status = history.get(digest)
+        saved_retry = dict(retry) if retry is not None else None
         if retry_file.exists():
             clear_retry(retry_file)
         record_status(path, history, digest, "starting")
@@ -1715,10 +2313,27 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
             elif resume_thread:
                 launch(binary, project, *candidate, managed=managed, show=show,
                        recovery=RETRY_PROMPT, resume_thread=resume_thread, already_opened=retry["opened"],
-                       on_thread=remember_thread, sessions=sessions)
+                       on_thread=remember_thread, sessions=sessions, host_disconnected=host_disconnected)
             else:
                 launch(binary, project, *candidate, managed=managed, show=show, recovery=recovery,
-                       on_thread=remember_thread, sessions=sessions)
+                       on_thread=remember_thread, sessions=sessions, prepared_thread=prepared_thread,
+                       host_disconnected=host_disconnected)
+        except WatcherDisconnected as exc:
+            if not exc.launched:
+                if saved_retry is not None:
+                    save_retry(retry_file, saved_retry)
+                    record_status(path, history, digest, "retrying")
+                    return saved_retry
+                if prev_status is None:
+                    updated = history.copy()
+                    updated.pop(digest, None)
+                    write_json_atomic(path, updated)
+                    history.clear()
+                    history.update(updated)
+                else:
+                    record_status(path, history, digest, prev_status)
+                return None
+            return None
         except SessionLimit:
             record_status(path, history, digest, "completed")
             print("续接会话到限，正在自动核对下一次交接。", flush=True)
@@ -1755,7 +2370,7 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
                 session = third
             print("原续接会话正被桌面端占用，正在新建 Codex 会话继续重试。", flush=True)
             continue
-        except LaunchFailed:
+        except LaunchFailed as exc:
             launch_failures += 1
             record_status(path, history, digest, "failed")
             if launch_failures >= 2:
@@ -1777,6 +2392,16 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
                     return None
                 if entry_kind == "handoff" and handoff(project / "HANDOFF.md") != current:
                     return None
+                # A failed exec spawn may have left a named, visible desktop thread.
+                # Reuse it only while it is still empty and owned by this handoff.
+                prepared_thread = exc.prepared_thread
+                if prepared_thread:
+                    _, child, _ = inspect_child_thread(sessions, project, prepared_thread)
+                    if (not child or not child.complete or child.session_id != prepared_thread or child.turns
+                            or not child.cli_continuation or child.provider != candidate[0] or not unchanged(child)):
+                        record_status(path, history, digest, 'uncertain')
+                        print('桌面会话状态待核对，请检查 Codex 会话，避免重复执行。', flush=True)
+                        return None
             continue
         except LaunchUncertain as exc:
             if not exc.non_transient and exc.thread_id and sessions is not None:
@@ -1819,10 +2444,6 @@ def check_pending_retry(retry, now, recent, sessions, project, target, current, 
         return (ab_action, ab_first, ab_second, ab_third)
     excluded = ({retry["source_session_id"], retry["thread_id"]} | ab_first) - {None, ""}
     guard_since = retry["guard_since"]
-    if any(s.session_id not in excluded and (
-            s.started >= guard_since or s.finished >= guard_since
-            or (s.active and s.observed >= guard_since)) for s in recent):
-        return ("cancel", 12, "uncertain", "检测到项目已有更新会话，已取消 429 自动重试。")
     if retry["kind"] == "handoff" and retry["thread_calls"] == 0:
         if current != (retry["handoff_mtime"], retry["digest"]):
             return ("cancel", 12, "failed", "HANDOFF.md 已更新，已取消旧的 429 自动重试。")
@@ -1848,6 +2469,28 @@ def check_pending_retry(retry, now, recent, sessions, project, target, current, 
                           and not thread_child.stopped and not thread_child.unsafe and not thread_child.mixed
                           and not thread_child.failed and not thread_child.limited else "uncertain")
                 return ("cancel", 12, status, "原续接会话状态已变化，已取消 429 自动重试。")
+        # A retry can be restarted after the host goes down. Older attempts in
+        # the same continuation chain remain in the rollout directory and have
+        # timestamps inside guard_since. Treat them as already-accounted-for
+        # failures instead of mistaking them for a new user session. The match
+        # uses the sanitized continuation prompt or handoff iteration, so an
+        # unrelated Pirten session still cancels the retry as before.
+        if thread_child is not None:
+            for prior in recent:
+                if (prior is thread_child or prior.session_id in excluded or not prior.complete
+                        or not prior.rate_limited or prior.finished > thread_child.finished):
+                    continue
+                same_limit_chain = (thread_child.inherited and prior.inherited
+                                    and isinstance(thread_child.inherited_prompt, str)
+                                    and thread_child.inherited_prompt == prior.inherited_prompt)
+                same_handoff_chain = (thread_child.from_handoff and prior.from_handoff
+                                      and thread_child.reply_iteration == prior.reply_iteration)
+                if same_limit_chain or same_handoff_chain:
+                    excluded.add(prior.session_id)
+    if any(s.session_id not in excluded and (
+            s.started >= guard_since or s.finished >= guard_since
+            or (s.active and s.observed >= guard_since)) for s in recent):
+        return ("cancel", 12, "uncertain", "检测到项目已有更新会话，已取消 429 自动重试。")
     if now < retry["next_retry_at"]:
         return ("wait", None, None, None)
     if thread_id:
@@ -1891,7 +2534,7 @@ def recover_legacy_rate_limit_retry(state_path, retry_path, history, sessions, p
         if (not child.complete or child.active or child.pending or not child.rate_limited
                 or child.limited or child.confirmed or child.stopped or child.unsafe or child.mixed):
             continue
-        if (child.source != "exec" or not (child.inherited or child.from_handoff)
+        if (not child.cli_continuation or not (child.inherited or child.from_handoff)
                 or child.calls != 0 or child.turns != 1 or child.user_messages != 1):
             continue
         if not valid_thread_id(child.session_id) or not child.model or not route(child.provider, child.model):
@@ -1969,6 +2612,152 @@ def recover_legacy_rate_limit_retry(state_path, retry_path, history, sessions, p
     save_retry(retry_path, recovered)
     record_status(state_path, history, digest, "retrying")
     return recovered
+
+
+def recover_legacy_limit_continuation(state_path, history, sessions, project, target, now):
+    """Requeue a managed limit continuation stranded by the old request-count gate.
+
+    Older listeners marked a managed inherited continuation as ``uncertain``
+    when its final internal task had no fresh user message. Such a session is
+    safe to retry only when it is complete, unchanged, has no pending tool, and
+    is the newest continuation in the project. Ambiguous or manually updated
+    histories remain uncertain and require inspection.
+    """
+    if (sessions is None or not sessions.is_dir() or not (project / ".git").exists()
+            or project.resolve() != project or not any(status == "uncertain" for status in history.values())):
+        return None
+    try:
+        current = handoff(target)
+    except (OSError, UnicodeError):
+        current = None
+    recent = changed_sessions(sessions, project, {}, now - MAX_RETRY_WINDOW - 3600)
+    matches = []
+    for child in recent:
+        digest = recovery_id(child)
+        if (history.get(digest) != "uncertain" or not child.desktop_continuation
+                or not child.inherited or not child.complete or child.active or child.pending
+                or not child.limited or child.rate_limited or child.calls <= 0
+                or child.stopped or child.unsafe or child.mixed or child.confirmed
+                or child.finished <= 0 or now - child.finished >= MAX_RETRY_WINDOW):
+            continue
+        status, prompt = child.recovery(current, history)
+        if status != 9 or not prompt:
+            continue
+        if any(other is not child and (
+                other.started >= child.finished or other.finished >= child.finished
+                or (other.active and other.observed >= child.finished)) for other in recent):
+            continue
+        matches.append(child)
+    return matches[0] if len(matches) == 1 else None
+
+
+def reconcile_rate_limit(state_path, retry_path, history, project, sessions, target, child, managed, show):
+    pending = [digest for digest, status in history.items() if status == 'starting']
+    if len(pending) != 1:
+        return None
+    digest = pending[0]
+    if child.finished <= 0 or time.time() - child.finished >= MAX_RETRY_WINDOW:
+        record_status(state_path, history, digest, 'uncertain')
+        print('PIRTEN_RESULT 15', flush=True)
+        print('持续触发 HTTP 429 限流已超过自动重试窗口，已停止自动重试，请稍后核对。', flush=True)
+        if not managed:
+            raise SystemExit(1)
+        return None
+    saved = read_running_meta(state_path, digest) or {}
+    kind = saved.get('kind') if saved.get('kind') in ('limit', 'handoff') else (
+        'handoff' if child.from_handoff else 'limit')
+    try:
+        current_handoff = handoff(target)
+    except (OSError, UnicodeError):
+        current_handoff = None
+    handoff_mtime = saved.get('handoff_mtime') if valid_number(saved.get('handoff_mtime')) else None
+    if kind == 'handoff':
+        if handoff_mtime is None and current_handoff and current_handoff[1] == digest:
+            handoff_mtime = current_handoff[0]
+        if child.calls == 0 and (handoff_mtime is None or current_handoff != (handoff_mtime, digest)):
+            record_status(state_path, history, digest, 'failed' if current_handoff is not None else 'uncertain')
+            print('PIRTEN_RESULT 12', flush=True)
+            print('HANDOFF.md 已更新，已取消旧的 429 自动重试。', flush=True)
+            return None
+    guard_since = saved.get('guard_since') if valid_number(saved.get('guard_since')) else child.started
+    source_session_id = saved.get('source_session_id') if isinstance(saved.get('source_session_id'), str) else ''
+    source_relpath = saved.get('source_relpath') if valid_relpath_value(saved.get('source_relpath')) else None
+    source_state = saved.get('source_state') if valid_thread_snapshot(saved.get('source_state')) else None
+    if source_state is None and source_relpath:
+        source_file = resolve_relpath(sessions, source_relpath)
+        if source_file is not None:
+            try:
+                source = Session(source_file, project)
+                source.read()
+                if source.complete:
+                    source_state = thread_snapshot(source_file, source)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                source_state = None
+    prev_attempts = saved.get('attempts')
+    attempts = prev_attempts if isinstance(prev_attempts, int) and not isinstance(prev_attempts, bool) and 1 <= prev_attempts <= 1000 else 0
+    first_failed_at = saved.get('first_failed_at') if valid_number(saved.get('first_failed_at')) else child.finished
+    prev_calls = saved.get('thread_calls')
+    thread_calls = prev_calls if isinstance(prev_calls, int) and not isinstance(prev_calls, bool) and prev_calls >= 0 else child.calls
+    opened = bool(saved.get('opened') or show)
+    retry_seed = {
+        'kind': kind, 'thread_id': child.session_id, 'thread_relpath': safe_relpath(sessions, child.path),
+        'thread_calls': thread_calls, 'source_session_id': source_session_id,
+        'source_relpath': source_relpath, 'source_state': source_state,
+        'handoff_mtime': handoff_mtime if kind == 'handoff' else None, 'guard_since': guard_since,
+        'attempts': attempts, 'first_failed_at': first_failed_at, 'opened': opened,
+    }
+    if valid_abandoned_threads(saved.get('abandoned_threads')):
+        retry_seed['abandoned_threads'] = saved['abandoned_threads']
+    if kind == 'handoff' and isinstance(saved.get('reply_iteration'), str) and re.fullmatch(r'[0-9]{1,6}', saved['reply_iteration']):
+        retry_seed['reply_iteration'] = saved['reply_iteration']
+    return schedule_rate_limit_retry(
+        state_path, retry_path, history, (handoff_mtime or guard_since, digest), project,
+        (child.provider, child.model, child.effort), managed, None, sessions, retry_seed, kind,
+        RateLimit(child.session_id, opened=opened))
+
+
+def project_status(project, home):
+    """Read-only diagnosis for one project. Never print content, paths or identifiers."""
+    try:
+        trusted = trusted_projects(home)
+    except (OSError, ValueError, ImportError):
+        print('无法读取 Codex 项目信任配置，请检查 config.toml 和 Python 的 TOML 支持。')
+        return 1
+    if project not in trusted:
+        print('未匹配到受信任的 Git 根目录，无法自动续接。请核对项目位置和 Codex 信任设置。')
+        return 1
+    now = time.time()
+    since = now - MAX_RETRY_WINDOW
+    state = home / 'magpie-turn-guard' / (project_key(project) + '.json')
+    try:
+        history = load_history(state)
+    except (OSError, ValueError):
+        print('项目已受信任，但无法读取交接记录。请核对记录和已有会话，避免重复执行。')
+        return 1
+    eligible = project in discover_projects(home, {project}, {}, now)
+    print('已匹配受信任的 Git 根目录。' + ('符合监听条件。' if eligible else '当前未匹配近期活动或待恢复记录。'))
+    recent = changed_sessions(home / 'sessions', project, {}, since)
+    routed = [s for s in recent if s.model and s.complete and not s.mixed]
+    stamp = lambda t: datetime.fromtimestamp(t).strftime('%Y-%m-%d %H:%M:%S')
+    limited = max((s for s in routed if s.limited and s.finished >= since),
+                  key=lambda s: s.finished, default=None)
+    if limited:
+        labels = {'starting': '已登记启动', 'completed': '已处理该次到限，请查看后续会话',
+                  'failed': '启动失败', 'draft': '已打开草稿', 'uncertain': '结果待核对',
+                  'retrying': '等待限流重试', 'waiting_tools': '等待工具返回'}
+        result = labels.get(history.get(recovery_id(limited)), '未找到该次到限的续接记录')
+        print(f'最近一次到限 {stamp(limited.finished)}，{result}。')
+    else:
+        print('近 26 小时未匹配到 Pirten 到限终止事件。')
+    latest = max((s for s in routed if max(s.started, s.finished, s.last_activity) >= since),
+                 key=lambda s: max(s.started, s.finished, s.last_activity), default=None)
+    if latest:
+        status = ('仍在运行' if latest.active else '已到限' if latest.limited else
+                  '已完成' if latest.succeeded else '限流' if latest.rate_limited else '结果待核对')
+        label = '桌面续接会话' if latest.desktop_continuation else 'Pirten 会话'
+        print(f'最近的{label} {stamp(max(latest.started, latest.finished, latest.last_activity))}，'
+              f'最后一轮{status}，待返回工具 {len(latest.pending)} 个。')
+    return 0
 
 
 def watch(project, home, binary, managed=False, desktop=False, show=False, watch_since_ms=None):
@@ -2050,14 +2839,39 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
             except (OSError, UnicodeError):
                 previous = None
         cache = {}
-        recovered = None
+        recovered_id = None
         had_starting = 'starting' in history.values()
+        bootstrap = []
+        reconciled_retry = False
         if had_starting:
             bootstrap = changed_sessions(sessions, project, cache, since - MAX_RETRY_WINDOW)
-            recovered = reconcile_starting(state_path, history, bootstrap, since, show)
+            recovered = reconcile_starting(state_path, history, bootstrap, since, show,
+                                           allow_rate_limit=not desktop and sessions.is_dir())
+            if recovered and recovered.rate_limited:
+                pending_retry = reconcile_rate_limit(
+                    state_path, retry_path, history, project, sessions, target, recovered, managed, show)
+                reconciled_retry = pending_retry is not None
+                recovered_id = None
+            elif recovered:
+                recovered_id = recovered.session_id
         if pending_retry is None and not desktop and sessions.is_dir():
             pending_retry = recover_legacy_rate_limit_retry(
                 state_path, retry_path, history, sessions, project, target, since)
+        if pending_retry is None and not desktop and sessions.is_dir():
+            stranded_limit = recover_legacy_limit_continuation(
+                state_path, history, sessions, project, target, since)
+            if stranded_limit is not None:
+                # Remove only the matched uncertain digest. The normal limit
+                # path will write ``starting`` immediately before launching,
+                # while unrelated uncertain results remain available for review.
+                stranded_digest = recovery_id(stranded_limit)
+                updated = history.copy()
+                updated.pop(stranded_digest, None)
+                write_json_atomic(state_path, updated)
+                history.clear()
+                history.update(updated)
+                recovered_id = stranded_limit.session_id
+                print('PIRTEN_RESULT 9', flush=True)
         latest_status = next(reversed(history.values()), None)
         if not had_starting and latest_status == 'uncertain':
             print("存在结果待核对的交接，请在 Codex 检查历史会话。", flush=True)
@@ -2065,6 +2879,14 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
             print('PIRTEN_RESULT 10', flush=True)
         reported = None
         print('已开始监听 Pirten 交接。' if managed else '等待本项目下一次 Pirten 交接，Ctrl+C 取消。', flush=True)
+        announced_running = False
+        if managed and 'starting' in history.values():
+            pending_digests = [digest for digest, status in history.items() if status == 'starting']
+            active_child = (starting_thread(state_path, pending_digests[0], bootstrap, state_path.stat().st_mtime)
+                            if len(pending_digests) == 1 else None)
+            if active_child and active_child.active:
+                print('检测到上次续接会话仍在运行，正在继续跟踪进度。', flush=True)
+                announced_running = True
         if pending_retry is not None:
             if desktop:
                 clear_retry(retry_path)
@@ -2072,7 +2894,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
                 pending_retry = None
                 print("PIRTEN_RESULT 13", flush=True)
                 print("已切换为草稿模式，已取消 429 自动重试。", flush=True)
-            else:
+            elif not reconciled_retry:
                 wait_left = max(0, int(pending_retry["next_retry_at"] - time.time()))
                 print("PIRTEN_RESULT 14", flush=True)
                 print(f"恢复待重试的 Pirten 交接任务，将在 {wait_left} 秒后继续重试（第 {pending_retry['attempts']} 次）。",
@@ -2091,14 +2913,28 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
                 else:
                     waiting = digest
                     scan_since = min(scan_since, now - MAX_RETRY_WINDOW)
-            if recovered or 'starting' in history.values():
+            if recovered_id or 'starting' in history.values():
                 scan_since = min(scan_since, since - MAX_RETRY_WINDOW)
             if pending_retry is not None:
                 scan_since = min(scan_since, max(pending_retry["guard_since"], now - MAX_RETRY_WINDOW - 3600))
             # Old errors are eligible only through an explicitly tracked recovery.
             recent = changed_sessions(sessions, project, cache, scan_since)
             if 'starting' in history.values():
-                recovered = reconcile_starting(state_path, history, recent, now, show)
+                child = reconcile_starting(state_path, history, recent, now, show,
+                                           allow_rate_limit=not desktop and sessions.is_dir())
+                if child and child.rate_limited:
+                    pending_retry = reconcile_rate_limit(
+                        state_path, retry_path, history, project, sessions, target, child, managed, show)
+                    recovered_id = None
+                elif child:
+                    recovered_id = child.session_id
+                elif managed and not announced_running and 'starting' in history.values():
+                    pending_digests = [digest for digest, status in history.items() if status == 'starting']
+                    active_child = (starting_thread(state_path, pending_digests[0], recent, state_path.stat().st_mtime)
+                                    if len(pending_digests) == 1 else None)
+                    if active_child and active_child.active:
+                        print('检测到上次续接会话仍在运行，正在继续跟踪进度。', flush=True)
+                        announced_running = True
             relevant = [s for s in recent if s.complete and s.model and s.metrics_at]
             if relevant:
                 latest = max(relevant, key=lambda s: s.metrics_at)
@@ -2131,13 +2967,16 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
                 pending_retry = resume_once(
                     state_path, history, (retry_stamp, pending_retry["digest"]), project, binary, retry_candidate,
                     managed, desktop, show, disconnected, recovery=first, session=second,
-                    sessions=sessions, retry_path=retry_path, retry=pending_retry, kind=pending_retry["kind"])
+                    sessions=sessions, retry_path=retry_path, retry=pending_retry, kind=pending_retry["kind"],
+                    host_disconnected=wait if managed else None)
+                if managed and wait(0):
+                    return
                 if not managed and pending_retry is None:
                     return
                 continue
             fresh = current and current[0] >= since and (not previous or previous[1] != current[1])
             candidates = [s for s in recent if current and current[1] not in history
-                          and (fresh or s is recovered) and s.candidate(current[0])]
+                          and (fresh or (recovered_id and s.session_id == recovered_id)) and s.candidate(current[0])]
             limits = []
             for session in recent:
                 if not session.complete or not session.limited:
@@ -2149,16 +2988,18 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
                         print('到限后等待工具返回已超时，结果待核对。', flush=True)
                     elif not session.pending:
                         limits.append(session)
-                elif digest not in history and (session.finished >= since or session is recovered):
+                elif digest not in history and (session.finished >= since or (recovered_id and session.session_id == recovered_id)):
                     limits.append(session)
-            if recovered and (not limits or now - recovered.finished >= 5):
-                recovered = None
+            if recovered_id and not any(s.session_id == recovered_id for s in candidates) and not any(
+                    s.session_id == recovered_id for s in limits):
+                recovered_id = None
             if not candidates and not limits:
                 if fresh and time.time() - current[0] > 300:
                     previous = current
                     print('未匹配到有效的 Pirten 完成事件，继续等待下一份交接。', flush=True)
                 continue
             if len(candidates) + len(limits) > 1:
+                recovered_id = None
                 print('PIRTEN_RESULT 12', flush=True)
                 for session in limits:
                     record_status(state_path, history, recovery_id(session), 'uncertain')
@@ -2169,16 +3010,21 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
                 session = candidates[0]
                 if any(s is not session and (s.started >= session.finished or s.finished >= session.finished
                        or (s.active and s.observed >= session.finished)) for s in recent):
+                    recovered_id = None
                     previous = current
                     print('PIRTEN_RESULT 12', flush=True)
                     continue
                 if not unchanged(session) or disconnected(0):
                     continue
+                recovered_id = None
                 previous = current
                 pending_retry = resume_once(
                     state_path, history, current, project, binary, session.candidate(current[0]),
                     managed, desktop, show, disconnected, session=session,
-                    sessions=sessions, retry_path=retry_path, kind="handoff")
+                    sessions=sessions, retry_path=retry_path, kind="handoff",
+                    host_disconnected=wait if managed else None)
+                if managed and wait(0):
+                    return
             else:
                 session = limits[0]
                 # Wait for late tool results, an abort, or a manual follow-up before claiming the turn.
@@ -2194,6 +3040,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
                 if not (project / '.git').exists() or project.resolve() != project:
                     status, prompt = 11, None
                 if not prompt:
+                    recovered_id = None
                     status_name = 'waiting_tools' if managed and status == 10 else 'uncertain'
                     record_status(state_path, history, digest, status_name)
                     print('PIRTEN_RESULT', status, flush=True)
@@ -2204,12 +3051,16 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
                     continue
                 if disconnected(0) or not unchanged(session):
                     continue
+                recovered_id = None
                 print('PIRTEN_RESULT 9', flush=True)
                 candidate = (session.provider, session.model, session.effort)
                 pending_retry = resume_once(
                     state_path, history, (session.finished, digest), project, binary, candidate,
                     managed, desktop, show, disconnected, prompt, session,
-                    sessions=sessions, retry_path=retry_path, kind="limit")
+                    sessions=sessions, retry_path=retry_path, kind="limit",
+                    host_disconnected=wait if managed else None)
+                if managed and wait(0):
+                    return
             if not managed and pending_retry is None:
                 return
 
@@ -2223,10 +3074,19 @@ if __name__ == "__main__":
     parser.add_argument("--discover", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--watch-since-ms", type=int, help=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--trust-recovery", choices=['on', 'off', 'status'],
+                      help="登记当前已信任的项目以静默恢复缺失记录、关闭或查看状态")
+    mode.add_argument("--status", action="store_true", help="只读检查本项目信任、监听条件及近期到限和续接记录")
     mode.add_argument("--desktop", action="store_true", help="在 macOS 打开 Codex 新对话草稿，确认后发送")
     mode.add_argument("--show-thread", action="store_true", help="自动续跑并在 macOS 打开同一会话")
     args = parser.parse_args()
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    if args.trust_recovery:
+        try:
+            TrustRecovery(home).configure(args.trust_recovery)
+        except (OSError, ValueError, ImportError, RuntimeError):
+            sys.exit('无法配置项目信任恢复，请核对 Codex 目录权限、信任记录和配置文件。')
+        sys.exit(0)
     if args.discover:
         discover(home, args.watch_since_ms or int(time.time() * 1000))
         sys.exit(0)
@@ -2234,6 +3094,8 @@ if __name__ == "__main__":
     project = Path(directory).expanduser().resolve()
     if not directory or not project.is_dir():
         parser.error("项目目录无效")
+    if args.status:
+        sys.exit(project_status(project, home))
     binary = shutil.which("codex")
     if (args.desktop or args.show_thread) and sys.platform != "darwin":
         print("桌面交接需要 macOS。")

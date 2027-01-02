@@ -41,6 +41,7 @@
       </div>
       <p id="health-local" hidden></p>
       <p id="health-advice" role="status">显示最近一次显式 Pirten Responses 请求。</p>
+      <p id="health-trust" role="status" hidden></p>
       <div class="health-footer">
         <span id="health-listener">等待监听状态</span>
         <span id="health-result">暂无交接记录</span>
@@ -173,7 +174,7 @@
           <p class="hint" id="pirten-auto-status" aria-live="polite"></p>
           <label class="check-item"><input type="checkbox" id="pirten-desktop">交接时打开 Codex 桌面新对话（macOS）</label>
           <label class="check-item"><input type="checkbox" id="pirten-desktop-auto">全自动：直接执行并打开同一会话，无需点发送</label>
-          <p class="hint">全自动模式收到 Pirten 会话到限错误后，会核对工具结果和项目进度，符合条件时自动新建会话继续。HTTP 429 限流会等待后重试。仅开启桌面新对话时预填草稿，关闭桌面选项则在后台执行。</p>
+          <p class="hint">全自动模式下，可在 Codex 会话列表中查找「交接续跑」。Pirten 会话到限后，插件会核对工具结果和项目进度，符合条件时新建会话继续。遇到 HTTP 429 限流会等待后重试。仅开启桌面新对话时预填草稿，关闭桌面选项则在后台执行。</p>
           <p class="hint">后台 CLI 使用工作区写权限。插件通过 Bash 在项目 AGENTS.md 中补充缺失的交接规则或更新旧版托管规则。</p>
         </div>
         <div class="pirten-guide-title">合规声明与官方交接说明</div>

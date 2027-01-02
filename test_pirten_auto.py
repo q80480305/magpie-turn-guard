@@ -8,7 +8,7 @@ import runpy
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 
 runner = runpy.run_path(str(Path(__file__).with_name("pirten-auto.py")))
@@ -23,6 +23,108 @@ def setUpModule():
 
 
 class DesktopTests(unittest.TestCase):
+    thread_id = '12345678-1234-1234-1234-123456789abc'
+
+    def app_server(self, projects=True, **overrides):
+        project = str(Path.cwd())
+        thread = dict(id=self.thread_id, source='vscode', originator=runner['DESKTOP_ORIGINATOR'],
+                      modelProvider='magpie', cwd=project, projectId='demo' if projects else None, turns=[])
+        thread.update(overrides)
+        listing = {'data': [{'id': 'demo', 'roots': [{'path': project}]}]}
+        replies = [
+            {'id': 1, 'result': {}},
+            {'id': 2, 'result': listing} if projects else {'id': 2, 'error': {'code': -32601}},
+            {'method': 'thread/started', 'params': {'thread': thread}},
+            {'id': 3, 'result': {'thread': thread, 'model': 'pirten/model'}},
+            {'id': 4, 'result': {}},
+        ]
+        app = MagicMock()
+        app.__enter__.return_value = app
+        app.stdin = io.StringIO()
+        app.stdout = [json.dumps(reply) for reply in replies]
+        return app
+
+    def test_desktop_binds_project_and_releases_writer_before_one_cli_prompt(self):
+        app = self.app_server()
+        cli = MagicMock()
+        cli.__enter__.return_value = cli
+        cli.stderr = io.StringIO()
+        cli.stdout = [json.dumps({'type': 'thread.started', 'thread_id': self.thread_id}),
+                      json.dumps({'type': 'thread.started', 'thread_id': self.thread_id}),
+                      json.dumps({'type': 'item.started', 'item': {'type': 'command_execution'}}),
+                      json.dumps({'type': 'turn.completed'})]
+        cli.wait.return_value = 0
+
+        def spawn(command, **options):
+            if command[1] == 'app-server':
+                return app
+            app.communicate.assert_called_once()
+            app.__exit__.assert_called_once()
+            self.assertEqual(command[1], 'exec')
+            self.assertEqual(command[-3:], ['resume', self.thread_id, '-'])
+            return cli
+
+        events = Mock()
+        events.attach_mock(cli.wait, 'exit')
+        with patch('subprocess.Popen', side_effect=spawn) as popen, patch('builtins.print') as report, \
+                patch.dict(runner['launch'].__globals__, show_thread=events.show):
+            runner['launch']('codex', Path.cwd(), 'magpie', 'pirten/model', 'high', managed=True,
+                             show=True, on_thread=events.register)
+        self.assertEqual(popen.call_count, 2)
+        requests = list(map(json.loads, app.stdin.getvalue().splitlines()))
+        self.assertEqual([r['method'] for r in requests],
+                         ['initialize', 'initialized', 'project/list', 'thread/start', 'thread/name/set'])
+        self.assertEqual(requests[0]['params']['clientInfo']['name'], runner['DESKTOP_ORIGINATOR'])
+        self.assertEqual(requests[3]['params'], dict(cwd=str(Path.cwd()), modelProvider='magpie',
+                         model='pirten/model', projectId='demo', sandbox='workspace-write',
+                         approvalPolicy='on-request', approvalsReviewer='user'))
+        self.assertEqual(requests[4]['params']['threadId'], self.thread_id)
+        self.assertTrue(requests[4]['params']['name'].startswith('交接续跑 · '))
+        cli.stdin.write.assert_called_once_with(runner['PROMPT'] + '\n')
+        self.assertEqual(report.call_args_list.count(call('新会话', self.thread_id, flush=True)), 1)
+        self.assertEqual(events.mock_calls, [call.register(self.thread_id), call.exit(), call.show(self.thread_id)])
+
+    def test_desktop_project_lookup_requires_one_exact_root_across_pages(self):
+        project = Path.cwd()
+        owner = {'id': 'owner', 'roots': [{'path': str(project.parent)}, {'path': str(project)}]}
+        other = {'id': 'other', 'roots': [{'path': str(project.parent)}]}
+        for last, expected in ((other, 'owner'), (owner, 'owner'), (dict(owner, id='second'), None)):
+            request = Mock(side_effect=[{'data': [owner], 'nextCursor': 'more'}, {'data': [last]}])
+            self.assertEqual(runner['desktop_project_id'](request, project), expected)
+            self.assertEqual(request.call_args.args[1]['cursor'], 'more')
+        self.assertIsNone(runner['desktop_project_id'](Mock(return_value={'data': [other]}), project))
+
+    def test_older_desktop_without_project_list_still_gets_an_interactive_thread(self):
+        app = self.app_server(projects=False)
+        with patch('subprocess.Popen', return_value=app):
+            result = runner['prepare_desktop_thread']('codex', Path.cwd(), 'magpie', 'pirten/model')
+        self.assertEqual(result, self.thread_id)
+        start = json.loads(app.stdin.getvalue().splitlines()[3])
+        self.assertNotIn('projectId', start['params'])
+
+    def test_unexpected_desktop_threads_are_never_named_or_resumed(self):
+        for fields in ({'id': 'new'}, {'source': 'exec'}, {'originator': 'other'}, {'projectId': 'other'},
+                       {'cwd': str(Path.cwd().parent)}, {'modelProvider': 'other'}, {'turns': [{}]},
+                       {'parentThreadId': 'other'}, {'forkedFromId': 'other'}, {'ephemeral': True}):
+            app = self.app_server(**fields)
+            with self.subTest(**fields), patch('subprocess.Popen', return_value=app), patch('builtins.print'):
+                self.assertIsNone(runner['prepare_desktop_thread']('codex', Path.cwd(), 'magpie', 'pirten/model'))
+                self.assertNotIn('thread/name/set', app.stdin.getvalue())
+                app.communicate.assert_called_once()
+
+    def test_wrong_resume_id_is_uncertain_and_never_opens_or_replays(self):
+        events = Mock()
+        with patch('subprocess.Popen') as spawn, patch.dict(runner['launch'].__globals__, show_thread=events.show):
+            process = spawn.return_value.__enter__.return_value
+            process.stdout = [json.dumps({'type': 'thread.started', 'thread_id': '33333333-3333-4333-8333-333333333333'}),
+                              json.dumps({'type': 'turn.completed'})]
+            process.wait.return_value = 0
+            with self.assertRaises(runner['LaunchUncertain']):
+                runner['launch']('codex', Path.cwd(), 'magpie', 'pirten/model', show=True, managed=True,
+                                 prepared_thread=self.thread_id, on_thread=events.register)
+            spawn.assert_called_once()
+            self.assertFalse(events.mock_calls)
+
     def test_handoff_effort_is_per_turn(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
@@ -47,9 +149,11 @@ class DesktopTests(unittest.TestCase):
                 self.assertEqual(result, ("magpie", "pirten/model", None if level == "unknown" else level))
 
     def test_open_completed_thread_after_exit_without_resubmitting(self):
-        thread_id = "12345678-1234-1234-1234-123456789abc"
+        thread_id = self.thread_id
         for show, failure in ((False, None), (True, None), (True, OSError())):
             with patch("subprocess.Popen") as spawn, patch("subprocess.run", side_effect=failure) as opener:
+                if show:
+                    spawn.side_effect = [OSError(), spawn.return_value]
                 process = spawn.return_value.__enter__.return_value
                 process.wait.return_value = 0
                 process.stdout = [json.dumps({"type": kind, "thread_id": thread_id}) for kind in
@@ -57,17 +161,24 @@ class DesktopTests(unittest.TestCase):
                 runner["launch"]("codex", "/tmp/demo", "magpie", "pirten/model", "persistent", managed=True, show=show)
                 command = spawn.call_args.args[0]
                 self.assertEqual(command[command.index("--effort") + 1], "persistent")
-                spawn.assert_called_once()
+                self.assertNotIn('resume', command)
+                self.assertEqual(spawn.call_count, 2 if show else 1)
                 if show:
+                    self.assertEqual(spawn.call_args_list[0].args[0][1], 'app-server')
                     opener.assert_called_once()
                     self.assertEqual(opener.call_args.args[0][-1], "codex://threads/" + thread_id)
                 else:
                     opener.assert_not_called()
 
     def test_reopen_after_writer_exits_even_if_desktop_was_opened_earlier(self):
-        thread_id = "12345678-1234-1234-1234-123456789abc"
-        for already_opened in (False, True):
-            with self.subTest(already_opened=already_opened), patch('subprocess.Popen') as spawn:
+        thread_id = self.thread_id
+        for already_opened, locked in ((False, False), (True, False), (False, True)):
+            with self.subTest(already_opened=already_opened, locked=locked), \
+                    tempfile.TemporaryDirectory() as directory, patch('subprocess.Popen') as spawn:
+                if locked:
+                    locks = Path(directory) / 'thread-writer-locks'
+                    locks.mkdir()
+                    (locks / (thread_id + '.lock')).touch()
                 process = spawn.return_value.__enter__.return_value
                 process.stdout = [json.dumps({'type': 'item.started', 'item': {'type': 'command_execution'}}),
                                   json.dumps({'type': 'turn.completed'})]
@@ -76,8 +187,9 @@ class DesktopTests(unittest.TestCase):
                 events.attach_mock(process.wait, 'exit')
                 with patch.dict(runner['launch'].__globals__, show_thread=events.show):
                     runner['launch']('codex', '/tmp/demo', 'magpie', 'pirten/demo', managed=True,
-                                     show=True, resume_thread=thread_id, already_opened=already_opened)
-                early = [] if already_opened else [call.show(thread_id)]
+                                     show=True, resume_thread=thread_id, already_opened=already_opened,
+                                     sessions=Path(directory) / 'sessions')
+                early = [] if already_opened or locked else [call.show(thread_id)]
                 self.assertEqual(events.mock_calls, early + [call.exit(), call.show(thread_id)])
                 spawn.assert_called_once()
 
@@ -195,6 +307,180 @@ class LaunchPipeTests(unittest.TestCase):
         with patch.dict(runner['launch'].__globals__, CLI_EXIT_GRACE_SECONDS=0.2, stop_process=stop):
             self.run_cli("for _ in range(200):\n    print('diagnostic')\n    time.sleep(0.02)")
         stop.assert_called_once()
+
+    def test_detached_cli_survives_watcher_disconnect_and_cleans_up_on_popen_error(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / 'done.txt'
+            thread_id = '12345678-1234-4234-8234-123456789abc'
+            source = (
+                "import json, os, pathlib, sys, time\n"
+                f"print(json.dumps({{'type':'thread.started','thread_id':{thread_id!r}}}), flush=True)\n"
+                "time.sleep(0.4)\n"
+                "print('{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}', flush=True)\n"
+                "print('post-detach diagnostic', file=sys.stderr, flush=True)\n"
+                "print('{\"type\":\"turn.completed\"}', flush=True)\n"
+                f"pathlib.Path({str(marker)!r}).write_text(str(os.getsid(0) if hasattr(os, 'getsid') else os.getpid()), encoding='utf-8')\n"
+            )
+            popen = subprocess.Popen
+            spawned = []
+            disconnected = {'value': False}
+            registered = []
+
+            def spawn(command, **options):
+                if command[0] == 'test-codex':
+                    command = [sys.executable, '-u', '-c', source]
+                proc = popen(command, **options)
+                spawned.append(proc)
+                return proc
+
+            def on_thread(tid):
+                registered.append(tid)
+                disconnected['value'] = True
+
+            started = time.monotonic()
+            with patch('subprocess.Popen', side_effect=spawn), patch('builtins.print'):
+                with self.assertRaises(runner['WatcherDisconnected']) as raised:
+                    runner['launch']('test-codex', Path(folder), 'magpie', 'pirten/model', managed=True,
+                                     on_thread=on_thread, host_disconnected=lambda _: disconnected['value'])
+            self.assertTrue(raised.exception.launched)
+            self.assertLess(time.monotonic() - started, 0.35)
+            self.assertEqual(registered, [thread_id])
+            self.assertEqual(len(spawned), 1)
+            proc = spawned[0]
+            self.assertIsNone(proc.poll())
+            try:
+                self.assertEqual(proc.wait(timeout=5), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            self.assertTrue(marker.is_file())
+            if hasattr(os, 'getsid'):
+                self.assertNotEqual(int(marker.read_text(encoding='utf-8')), os.getsid(0))
+
+            # Verify Popen failure closes fds/readers before unlinking (Windows safety).
+            events = []
+            fake_out = Path(folder) / 'a.out'
+            fake_err = Path(folder) / 'a.err'
+            fake_out.write_bytes(b'')
+            fake_err.write_bytes(b'')
+            out_fd = os.open(fake_out, os.O_RDWR)
+            err_fd = os.open(fake_err, os.O_RDWR)
+            out_reader = open(fake_out, 'rb')
+            err_reader = open(fake_err, 'rb')
+            real_close = os.close
+            real_unlink = Path.unlink
+
+            def tracked_close(fd):
+                if fd in (out_fd, err_fd):
+                    events.append('close_fd')
+                return real_close(fd)
+
+            def tracked_unlink(path_self, missing_ok=False):
+                if path_self in (fake_out, fake_err):
+                    events.append('unlink')
+                return real_unlink(path_self, missing_ok=missing_ok)
+
+            with patch.dict(runner['launch'].__globals__,
+                            open_detached_streams=lambda: (out_fd, err_fd, out_reader, err_reader, [fake_out, fake_err])), \
+                    patch('subprocess.Popen', side_effect=OSError('spawn failed')), \
+                    patch('os.close', side_effect=tracked_close), \
+                    patch.object(Path, 'unlink', tracked_unlink), \
+                    patch('builtins.print'):
+                with self.assertRaises(runner['LaunchFailed']):
+                    runner['launch']('test-codex', Path(folder), 'magpie', 'pirten/model', managed=True)
+            self.assertEqual(events, ['close_fd', 'close_fd', 'unlink', 'unlink'])
+            self.assertTrue(out_reader.closed and err_reader.closed)
+            self.assertFalse(fake_out.exists() or fake_err.exists())
+
+            # Verify regular_file draining reads all pre-exit bytes even if monotonic passes drain_until.
+            big_file = Path(folder) / 'big.out'
+            payload = ('a' * 70000) + '\n{"type":"turn.completed"}\n'
+            big_file.write_text(payload, encoding='utf-8')
+            proc_done = Mock()
+            proc_done.poll.return_value = 0
+            with open(big_file, 'rb') as stream, patch('time.monotonic', side_effect=[0, 0, 5, 5, 5]):
+                lines = [ln for ln in runner['cli_lines'](proc_done, stream, regular_file=True) if ln is not None]
+            self.assertEqual(lines, ['a' * 70000, '{"type":"turn.completed"}'])
+
+    def test_broken_pipe_and_prelaunch_disconnect_preserve_state_safely(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder)
+            state = project / 'state.json'
+            retry_path = project / 'state.retry.json'
+            target = project / 'HANDOFF.md'
+            target.write_text('目标 已完成 验证 下一步 约束', encoding='utf-8')
+            current = runner['handoff'](target)
+            digest = current[1]
+            thread_id = '12345678-1234-4234-8234-123456789abc'
+
+            # 1. Broken stdout on "新会话" after thread.started detaches instead of marking uncertain.
+            source = (
+                "import json, time\n"
+                f"print(json.dumps({{'type':'thread.started','thread_id':{thread_id!r}}}), flush=True)\n"
+                "time.sleep(0.3)\n"
+                "print('{\"type\":\"turn.completed\"}', flush=True)\n"
+            )
+            popen = subprocess.Popen
+            spawned = []
+
+            def spawn(command, **options):
+                if command[0] == 'test-codex':
+                    command = [sys.executable, '-u', '-c', source]
+                proc = popen(command, **options)
+                spawned.append(proc)
+                return proc
+
+            def broken_new_session(*args, **kwargs):
+                if args and args[0] == '新会话':
+                    raise BrokenPipeError(errno.EPIPE, 'host closed stdout')
+
+            history = {}
+            with patch('subprocess.Popen', side_effect=spawn), patch('builtins.print', side_effect=broken_new_session):
+                runner['resume_once'](state, history, current, project, 'test-codex', ('magpie', 'pirten/model', None),
+                                      True, False, False, lambda _: False, retry_path=retry_path,
+                                      host_disconnected=lambda _: False)
+            self.assertEqual(history[digest], 'starting')
+            saved = runner['read_running_meta'](state, digest)
+            self.assertIsNotNone(saved)
+            self.assertEqual(saved['thread_id'], thread_id)
+            proc = spawned[0]
+            try:
+                self.assertEqual(proc.wait(timeout=5), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+            # 2. Host disconnect during prepare_desktop_thread (before Popen) restores retry state cleanly.
+            retry_entry = {
+                'version': 1, 'digest': digest, 'kind': 'handoff', 'provider': 'magpie', 'model': 'pirten/model',
+                'effort': None, 'thread_id': None, 'thread_relpath': None, 'thread_state': None, 'thread_calls': 0,
+                'source_session_id': '', 'source_relpath': None, 'source_state': None, 'handoff_mtime': current[0],
+                'guard_since': current[0], 'attempts': 1, 'first_failed_at': current[0],
+                'next_retry_at': current[0] + 15, 'opened': False,
+            }
+            runner['save_retry'](retry_path, retry_entry)
+            history = {digest: 'retrying'}
+            runner['write_json_atomic'](state, history)
+            disconnected = {'value': False}
+
+            def fake_prepare(*args):
+                disconnected['value'] = True
+                return thread_id
+
+            with patch.dict(runner['launch'].__globals__, prepare_desktop_thread=fake_prepare), \
+                    patch('subprocess.Popen') as mock_popen, patch('builtins.print'):
+                result = runner['resume_once'](
+                    state, history, current, project, 'test-codex', ('magpie', 'pirten/model', None),
+                    True, False, True, lambda _: False, retry_path=retry_path, retry=retry_entry,
+                    host_disconnected=lambda _: disconnected['value'])
+            mock_popen.assert_not_called()
+            self.assertEqual(history[digest], 'retrying')
+            self.assertIsNotNone(result)
+            self.assertTrue(retry_path.is_file())
 
 
 class RecoveryTests(unittest.TestCase):
@@ -387,6 +673,176 @@ class ProjectDiscoveryTests(unittest.TestCase):
             setup.assert_not_called()
             launch.assert_not_called()
 
+    def test_missing_trust_counts_prior_watchers_once_across_restarts(self):
+        count = runner['unmatched_watchers']
+        seen = {}
+        self.assertEqual(count(self.home, {self.project}, {self.project}, seen, self.now), 0)
+        self.assertEqual(count(self.home, set(), set(), seen, self.now + 1), 1)
+        state = self.home / 'magpie-turn-guard'
+        state.mkdir()
+        key = runner['project_key'](self.project)
+        for name in (key, key + '.json', key + '.retry.json', 'b' * 64 + '.invalid', 'misc.json'):
+            path = state / name
+            path.write_text('invalid content must not be parsed', encoding='utf-8')
+            os.utime(path, (self.now, self.now))
+        seen.clear()
+        self.assertEqual(count(self.home, {self.other}, {self.other}, seen, self.now + 2), 1)
+        self.assertEqual(count(self.home, {self.project, self.other}, set(), seen, self.now + 3), 0)
+        self.assertEqual(count(self.home, set(), set(), seen, self.now + 4), 2)
+        self.assertEqual(count(self.home, set(), set(), seen, self.now + runner['MAX_RETRY_WINDOW'] + 5), 0)
+        self.assertEqual(seen, {})
+
+    def test_status_never_reads_untrusted_session_or_writes_rules(self):
+        self.trust(self.other)
+        with patch.dict(runner['project_status'].__globals__, changed_sessions=Mock(), discover_projects=Mock()) as scope, \
+                patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(runner['project_status'](self.project, self.home), 1)
+            self.assertIn('未匹配到受信任', out.getvalue())
+            self.config.write_text('[broken', encoding='utf-8')
+            self.assertEqual(runner['project_status'](self.project, self.home), 1)
+            self.assertIn('无法读取', out.getvalue())
+            scope['changed_sessions'].assert_not_called()
+            scope['discover_projects'].assert_not_called()
+        self.assertFalse((self.project / 'AGENTS.md').exists())
+        self.assertFalse((self.home / 'magpie-turn-guard').exists())
+
+
+class TrustRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.guard = runner['TrustRecovery'](self.home)
+        self.config = self.guard.config
+        self.a = self.home / '项目 A'
+        self.b = self.home / 'project.B'
+        self.other = self.home / 'other'
+        for root in (self.a, self.b, self.other):
+            root.mkdir()
+        (self.a / '.git').mkdir()
+        self.base = b'\xef\xbb\xbfmodel = "different"\r\n# keep this comment\r\n'
+        self.config.write_bytes(self.base + self.entry(self.a) + self.entry(self.b))
+
+    @staticmethod
+    def entry(root, level='trusted'):
+        return f"[projects.{json.dumps(str(root))}]\r\ntrust_level = '{level}'\r\n".encode()
+
+    def enable(self):
+        with patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.guard.configure('on')
+        self.assertNotIn(str(self.home), out.getvalue())
+        self.assertEqual(set(self.guard.read()), {str(self.a), str(self.b)})
+        if os.name == 'posix':
+            self.assertEqual(self.guard.path.stat().st_mode & 0o777, 0o600)
+
+    def projects(self):
+        return runner['parse_config'](self.config.read_bytes()).get('projects', {})
+
+    def test_opt_in_restart_and_stable_bulk_restore_preserve_unrelated_settings(self):
+        initial = self.config.read_bytes()
+        self.assertEqual(self.guard.poll(), 0)
+        self.assertFalse(self.guard.state.exists())
+        self.enable()
+        self.assertEqual(self.config.read_bytes(), initial)
+        self.config.write_bytes(self.base)
+        guard = runner['TrustRecovery'](self.home)
+        with patch('sys.stdout', new_callable=io.StringIO) as out, patch('subprocess.Popen') as spawn:
+            self.assertEqual(guard.poll(), 2)
+            self.assertEqual(self.config.read_bytes(), self.base)
+            self.assertEqual(guard.poll(), 2)
+            self.assertEqual(out.getvalue(), '')
+            spawn.assert_not_called()
+        self.assertEqual(set(self.projects()), {str(self.a), str(self.b)})
+        self.assertTrue(self.config.read_bytes().startswith(self.base))
+        self.assertNotIn(b'\n', self.config.read_bytes().replace(b'\r\n', b''))
+        self.assertEqual(runner['trusted_projects'](self.home), {self.a})
+        after = self.config.stat().st_mtime_ns
+        guard.poll()
+        guard.poll()
+        self.assertEqual(self.config.stat().st_mtime_ns, after)
+
+    def test_single_loss_changing_profile_and_off(self):
+        self.enable()
+        self.config.write_bytes(self.base)
+        self.guard.poll()
+        changed = self.base + self.entry(self.a) + self.entry(self.other)
+        self.config.write_bytes(changed)
+        self.guard.poll()
+        self.assertEqual(self.config.read_bytes(), changed)
+        self.guard.poll()
+        self.assertTrue(self.config.read_bytes().startswith(changed))
+        self.assertEqual(set(self.projects()), {str(self.a), str(self.b), str(self.other)})
+        self.assertNotIn(str(self.other), self.guard.read())
+        self.guard.configure('off')
+        self.config.write_bytes(self.base)
+        self.guard.poll()
+        self.guard.poll()
+        self.assertEqual(self.config.read_bytes(), self.base)
+        self.assertFalse(self.guard.path.exists())
+
+    def test_explicit_revocation_survives_profile_change_and_restart(self):
+        self.enable()
+        self.config.write_bytes(self.base + self.entry(self.a, 'untrusted'))
+        self.assertEqual(self.guard.poll(), 1)
+        self.guard.poll()
+        self.assertEqual(self.projects()[str(self.a)]['trust_level'], 'untrusted')
+        self.config.write_bytes(self.base)
+        guard = runner['TrustRecovery'](self.home)
+        guard.poll()
+        guard.poll()
+        self.assertEqual(set(self.projects()), {str(self.b)})
+
+    def test_missing_or_replaced_root_and_git_marker_are_not_trusted(self):
+        self.enable()
+        (self.a / '.git').rename(self.a / 'old-git')
+        (self.a / '.git').mkdir()
+        self.b.rename(self.home / 'old-b')
+        self.config.write_bytes(self.base)
+        self.guard.poll()
+        self.guard.poll()
+        self.b.mkdir()
+        self.guard.poll()
+        self.assertEqual(self.config.read_bytes(), self.base)
+
+    @unittest.skipIf(os.name == 'nt', 'symlink creation requires Windows developer mode')
+    def test_alias_revocation_symlink_and_unsafe_registry(self):
+        self.enable()
+        alias = self.home / 'alias'
+        alias.symlink_to(self.a, target_is_directory=True)
+        self.config.write_bytes(self.base + self.entry(alias, 'untrusted'))
+        self.guard.poll()
+        self.assertNotIn(str(self.a), self.guard.read())
+        self.b.rename(self.home / 'old-b')
+        self.b.symlink_to(self.other, target_is_directory=True)
+        self.config.write_bytes(self.base)
+        self.guard.poll()
+        self.guard.poll()
+        self.assertEqual(self.projects(), {})
+        self.guard.path.chmod(0o644)
+        self.assertEqual(self.guard.poll(), -1)
+        self.assertEqual(self.config.read_bytes(), self.base)
+
+    def test_invalid_incomplete_and_concurrently_edited_config_fail_closed(self):
+        self.enable()
+        self.config.unlink()
+        self.assertEqual(self.guard.poll(), -1)
+        self.assertFalse(self.config.exists())
+        for data in (b'', b'[unfinished', b'projects = 4'):
+            self.config.write_bytes(data)
+            self.guard.poll()
+            self.guard.poll()
+            self.assertEqual(self.config.read_bytes(), data)
+        self.config.write_bytes(self.base)
+        self.guard.poll()
+        rewrite = self.base + self.entry(self.b, 'untrusted')
+        with patch('os.fsync', side_effect=lambda _: self.config.write_bytes(rewrite)):
+            self.guard.poll()
+        self.assertEqual(self.config.read_bytes(), rewrite)
+        self.assertEqual(list(self.home.glob('.trust-*')), [])
+        self.guard.poll()
+        self.guard.poll()
+        self.assertEqual(self.projects()[str(self.b)]['trust_level'], 'untrusted')
+
 
 class LimitRecoveryTests(unittest.TestCase):
     def setUp(self):
@@ -567,6 +1023,40 @@ class LimitRecoveryTests(unittest.TestCase):
                         '当前会话已达 80 轮上限', 'Pirten 上限为 80 轮 (HTTP 400, invalid_request_error)'):
             self.assertFalse(runner['limit_error']({'message': message}), message)
 
+    def test_status_separates_processed_limit_from_later_desktop_success_without_replay(self):
+        (self.root / 'config.toml').write_text(
+            f"[projects.'{self.project}']\ntrust_level = 'trusted'\n", encoding='utf-8')
+        self.records[-1]['payload']['error'] = {
+            'message': 'Pirten 开发者计划: GPT 当前会话已达 100 轮上限，请新开会话继续。'
+                       '上限按历史助手轮数计算，工具调用也可能增加轮数。本次请求不计分，'
+                       '已有记录仍按会话质量判定。 (HTTP 400, invalid_request_error)'}
+        limited = self.read()
+        self.assertTrue(limited.limited)
+        path = self.root / 'magpie-turn-guard' / (runner['project_key'](self.project) + '.json')
+        path.parent.mkdir()
+        runner['write_json_atomic'](path, {runner['recovery_id'](limited): 'completed'})
+        self.now += 5
+        self.records.clear()
+        self.add('session_meta', cwd=str(self.project), source='vscode', originator=runner['DESKTOP_ORIGINATOR'],
+                 model_provider='magpie', id='private-thread')
+        self.add('event_msg', type='task_started', turn_id='b')
+        self.add('turn_context', cwd=str(self.project), model='pirten/demo', turn_id='b')
+        self.add('response_item', type='message', role='user', content=limited.recovery()[1])
+        self.add('event_msg', type='task_complete', turn_id='b', last_agent_message='private-response')
+        self.save(self.sessions / 'rollout-next.jsonl')
+        before = {f: f.read_bytes() for f in self.root.rglob('*') if f.is_file()}
+        with patch('sys.stdout', new_callable=io.StringIO) as out, patch('subprocess.Popen') as launch:
+            self.assertEqual(runner['project_status'](self.project, self.root), 0)
+            launch.assert_not_called()
+        result = out.getvalue()
+        self.assertIn('符合监听条件', result)
+        self.assertIn('已处理该次到限', result)
+        self.assertIn('桌面续接会话', result)
+        self.assertIn('最后一轮已完成，待返回工具 0 个', result)
+        for value in (str(self.root), '继续验证手机页面', 'ignored output', 'private-thread', 'private-response'):
+            self.assertNotIn(value, result)
+        self.assertEqual(before, {f: f.read_bytes() for f in self.root.rglob('*') if f.is_file()})
+
     def test_structured_assistant_turn_limit_requires_a_terminal_error(self):
         code = 'assistant_turns_limit'
         self.records[-1]['payload']['error'] = {'message': json.dumps({'error': {'code': code}})}
@@ -730,6 +1220,73 @@ class LimitRecoveryTests(unittest.TestCase):
         self.assertEqual(child.recovery(), (11, None))
         self.records[3]['payload']['content'] += ' tampered'
         self.assertIsNone(self.read().recovery()[1])
+
+    def test_managed_inherited_continuation_recovers_without_new_user_message(self):
+        original = self.read().recovery()[1]
+        self.records[0]['payload']['source'] = 'vscode'
+        self.records[0]['payload']['originator'] = runner['DESKTOP_ORIGINATOR']
+        self.records[3]['payload']['content'] = original
+        self.add('event_msg', type='task_started', turn_id='b')
+        self.add('turn_context', model='pirten/demo', cwd=str(self.project), turn_id='b', effort='persistent')
+        for _ in range(100):
+            self.add('event_msg', type='token_count')
+        self.add('event_msg', type='task_complete', turn_id='b', error={
+            'message': 'Pirten 当前会话已达 100 轮上限'})
+        session = self.read()
+        self.assertTrue(session.inherited)
+        self.assertTrue(session.cli_continuation)
+        self.assertEqual(len(session.requests), session.request_count)
+        self.assertEqual(session.recovery(), (9, runner['recovery_prompt'](200, ['继续验证手机页面'])))
+
+    def test_managed_cli_originator_continuation_recovers_without_new_user_message(self):
+        original = self.read().recovery()[1]
+        self.records[0]['payload']['source'] = 'cli'
+        self.records[0]['payload']['originator'] = runner['DESKTOP_ORIGINATOR']
+        self.records[3]['payload']['content'] = original
+        self.add('event_msg', type='task_started', turn_id='b')
+        self.add('turn_context', model='pirten/demo', cwd=str(self.project), turn_id='b', effort='persistent')
+        for _ in range(100):
+            self.add('event_msg', type='token_count')
+        self.add('event_msg', type='task_complete', turn_id='b', error={
+            'message': 'Pirten 当前会话已达 100 轮上限'})
+        session = self.read()
+        self.assertTrue(session.desktop_continuation)
+        self.assertTrue(session.cli_continuation)
+        self.assertEqual(session.recovery(), (9, runner['recovery_prompt'](200, ['继续验证手机页面'])))
+
+    def test_stranded_managed_limit_is_requeued_only_when_it_is_the_newest_uncertain_session(self):
+        import time
+        original = self.read().recovery()[1]
+        self.records[0]['payload']['source'] = 'vscode'
+        self.records[0]['payload']['originator'] = runner['DESKTOP_ORIGINATOR']
+        self.records[3]['payload']['content'] = original
+        self.add('event_msg', type='task_started', turn_id='b')
+        self.add('turn_context', model='pirten/demo', cwd=str(self.project), turn_id='b', effort='persistent')
+        for _ in range(100):
+            self.add('event_msg', type='token_count')
+        self.add('event_msg', type='task_complete', turn_id='b', error={
+            'message': 'Pirten 当前会话已达 100 轮上限'})
+        child = self.read()
+        state = self.root / 'state.json'
+        history = {runner['recovery_id'](child): 'uncertain'}
+        runner['write_json_atomic'](state, history)
+        recovered = runner['recover_legacy_limit_continuation'](
+            state, history, self.root / 'sessions', self.project, self.project / 'HANDOFF.md', time.time())
+        self.assertIsNotNone(recovered)
+        self.assertEqual(recovered.session_id, child.session_id)
+
+        newer = self.sessions / 'rollout-newer.jsonl'
+        from datetime import datetime, timezone
+        stamp = datetime.fromtimestamp(self.now + 1, timezone.utc).isoformat()
+        newer_records = [
+            {'type': 'session_meta', 'timestamp': stamp, 'payload': {
+                'cwd': str(self.project), 'source': 'vscode', 'model_provider': 'magpie', 'id': 'newer'}},
+            {'type': 'event_msg', 'timestamp': stamp, 'payload': {
+                'type': 'task_started', 'turn_id': 'newer-turn'}},
+        ]
+        newer.write_text(''.join(json.dumps(record) + '\n' for record in newer_records), encoding='utf-8')
+        self.assertIsNone(runner['recover_legacy_limit_continuation'](
+            state, history, self.root / 'sessions', self.project, self.project / 'HANDOFF.md', time.time()))
 
     def test_trusted_handoff_can_continue_after_limit(self):
         self.records[3]['payload']['content'] = runner['PROMPT']
@@ -971,10 +1528,62 @@ class RateLimitRetryTests(unittest.TestCase):
         self.assertEqual(json.loads(state.read_text())[digest], 'completed')
         self.assertFalse(runner['running_path'](state).exists())
 
+    def test_restart_only_reopens_interactive_threads_created_by_the_guard(self):
+        for originator in (runner['DESKTOP_ORIGINATOR'], 'other_client'):
+            with self.subTest(originator=originator):
+                state, digest = self.interrupted_watch('success')
+                child = self.child_path()
+                records = [json.loads(line) for line in child.read_text(encoding='utf-8').splitlines()]
+                records[0]['payload'].update(source='vscode', originator=originator)
+                self.write_jsonl(child, records, self.now + 1000)
+                launch, show = self.restart_watcher(self.now + 1000)
+                launch.assert_not_called()
+                if originator == runner['DESKTOP_ORIGINATOR']:
+                    show.assert_called_once_with(self.thread_id)
+                    self.assertEqual(runner['load_history'](state)[digest], 'completed')
+                else:
+                    show.assert_not_called()
+                    self.assertEqual(runner['load_history'](state)[digest], 'uncertain')
+
+    def test_exec_start_retry_reuses_only_the_empty_desktop_thread(self):
+        state, _ = self.state_paths()
+        self.state_dir.mkdir()
+        document = self.project / 'HANDOFF.md'
+        document.write_text('目标 已完成 验证 下一步 约束', encoding='utf-8')
+        current = runner['handoff'](document)
+        for taken_over in (False, True):
+            with self.subTest(taken_over=taken_over):
+                records = [self.make_record(self.now, 'session_meta', cwd=str(self.project), source='vscode',
+                                            originator=runner['DESKTOP_ORIGINATOR'], model_provider='magpie',
+                                            id=self.thread_id)]
+                if taken_over:
+                    records.append(self.make_record(self.now + 1, 'event_msg', type='task_started', turn_id='manual'))
+                self.write_jsonl(self.child_path(), records)
+                history = {}
+                cli = MagicMock()
+                cli.__enter__.return_value = cli
+                cli.stdout = [json.dumps({'type': 'thread.started', 'thread_id': self.thread_id}),
+                              json.dumps({'type': 'turn.completed'})]
+                cli.wait.return_value = 0
+                prepare = Mock(return_value=self.thread_id)
+                with patch.dict(runner['resume_once'].__globals__, prepare_desktop_thread=prepare,
+                                show_thread=Mock()), patch('subprocess.Popen', side_effect=[OSError(), cli]) as spawn:
+                    runner['resume_once'](state, history, current, self.project, 'codex', ('magpie', 'pirten/demo', None),
+                                          True, False, True, lambda seconds: False, sessions=self.root / 'sessions')
+                prepare.assert_called_once()
+                if taken_over:
+                    spawn.assert_called_once()
+                    self.assertEqual(history[current[1]], 'uncertain')
+                else:
+                    self.assertEqual(spawn.call_count, 2)
+                    self.assertEqual(spawn.call_args.args[0][-3:], ['resume', self.thread_id, '-'])
+                    cli.stdin.write.assert_called_once_with(runner['PROMPT'] + '\n')
+                    self.assertEqual(history[current[1]], 'completed')
+
     def test_restart_chains_exact_registered_limit_once(self):
         state, digest = self.interrupted_watch('limit')
         launch, show = self.restart_watcher(self.now + 1000)
-        show.assert_not_called()
+        show.assert_called_once_with(self.thread_id)
         launch.assert_called_once()
         self.assertIn('继续验证手机页面', launch.call_args.kwargs['recovery'])
         self.assertEqual(json.loads(state.read_text())[digest], 'completed')
@@ -1168,14 +1777,16 @@ class RateLimitRetryTests(unittest.TestCase):
 
         with patch('subprocess.Popen', side_effect=fake_popen), \
                 patch.dict(runner['watch'].__globals__, watch_stdin=lambda: disconnect_first,
-                           show_thread=Mock()) as scope, \
+                           prepare_desktop_thread=Mock(return_value=self.thread_id), show_thread=Mock()) as scope, \
                 patch('shutil.which', return_value=None), \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
             scope['show_thread'].assert_not_called()
+            scope['prepare_desktop_thread'].assert_called_once()
 
         self.assertEqual(len(calls), 2)
-        self.assertNotIn('resume', calls[0][0])
+        self.assertEqual(calls[0][0][-3:], ['resume', self.thread_id, '-'])
+        self.assertIn('继续验证手机页面', ''.join(calls[0][1]))
         self.assertIn('resume', calls[1][0])
         self.assertEqual(calls[1][0][-2:], [self.thread_id, '-'])
         self.assertEqual(''.join(calls[1][1]).strip(), runner['RETRY_PROMPT'])
@@ -1966,7 +2577,7 @@ class RateLimitRetryTests(unittest.TestCase):
 
         with patch('subprocess.Popen', side_effect=fake_popen), \
                 patch.dict(runner['watch'].__globals__, watch_stdin=lambda: disconnect_one,
-                           show_thread=Mock()) as scope, \
+                           prepare_desktop_thread=Mock(return_value=None), show_thread=Mock()) as scope, \
                 patch('shutil.which', return_value=None), \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
@@ -2327,3 +2938,307 @@ class RateLimitRetryTests(unittest.TestCase):
             retry_entry, self.root / 'sessions', self.project, self.project / 'HANDOFF.md',
             {'a' * 64: 'starting'}, False, lambda _: False)
         self.assertEqual((action, status), ('cancel', 'uncertain'))
+
+    def test_restart_tracks_active_detached_cli_then_reconciles_completion_and_limit_chain(self):
+        source = runner['Session'](self.source_file, self.project)
+        source.read()
+        digest = runner['recovery_id'](source)
+        prompt = source.recovery()[1]
+        state, _ = self.state_paths()
+        self.state_dir.mkdir(exist_ok=True)
+
+        # 1. Detached CLI is still active across host restart, then finishes with a 100-turn limit and chains once.
+        runner['record_status'](state, {}, digest, 'starting')
+        os.utime(state, (self.now, self.now))
+        runner['write_json_atomic'](runner['running_path'](state), {
+            'digest': digest, 'thread_id': self.thread_id, 'kind': 'limit',
+            'source_session_id': source.session_id,
+            'source_relpath': runner['safe_relpath'](self.root / 'sessions', self.source_file),
+            'guard_since': source.started,
+        })
+        active_records = [
+            self.make_record(self.now, 'session_meta', cwd=str(self.project), source='vscode',
+                             originator=runner['DESKTOP_ORIGINATOR'], model_provider='magpie', id=self.thread_id),
+            self.make_record(self.now, 'event_msg', type='task_started', turn_id='child-live'),
+            self.make_record(self.now, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='child-live'),
+            self.make_record(self.now, 'response_item', type='message', role='user', content=prompt),
+            self.make_record(self.now + 2, 'event_msg', type='token_count'),
+        ]
+        self.write_jsonl(self.child_path(), active_records, mtime=self.now + 2)
+
+        clock = {'now': self.now + 10}
+        ticks = {'count': 0}
+        printed = []
+        launch = Mock()
+        show = Mock()
+
+        def wait_tick(timeout):
+            if timeout == 0:
+                return False
+            ticks['count'] += 1
+            if ticks['count'] == 1:
+                return False
+            if ticks['count'] == 2:
+                # Child finishes with 100-turn limit while watcher 2 is running.
+                done_records = active_records + [
+                    self.make_record(self.now + 12, 'event_msg', type='task_complete', turn_id='child-live', error={
+                        'message': 'Pirten 开发者计划: 当前会话已达 100 轮上限，请新开会话继续',
+                    }),
+                ]
+                self.write_jsonl(self.child_path(), done_records, mtime=self.now + 12)
+                clock['now'] = self.now + 13
+                return False
+            if ticks['count'] == 3:
+                # Advance past 5-second grace window so watcher 2 chains to the next continuation.
+                clock['now'] = self.now + 20
+                return False
+            return True
+
+        with patch.dict(runner['watch'].__globals__, launch=launch, show_thread=show,
+                        watch_stdin=lambda: wait_tick), \
+                patch('shutil.which', return_value=None), \
+                patch('time.time', side_effect=lambda: clock['now']), \
+                patch('builtins.print', side_effect=lambda *a, **kw: printed.append(' '.join(map(str, a)))):
+            runner['watch'](self.project, self.root, 'mock', managed=True, show=True,
+                            watch_since_ms=(self.now + 10) * 1000)
+
+        self.assertTrue(any('检测到上次续接会话仍在运行' in line for line in printed), printed)
+        show.assert_called_once_with(self.thread_id)
+        launch.assert_called_once()
+        self.assertIn('继续验证手机页面', launch.call_args.kwargs['recovery'])
+        self.assertEqual(runner['load_history'](state)[digest], 'completed')
+
+        # 2. Detached CLI still active across restart, then completes normally without relaunching.
+        digest_ok = 'b' * 64
+        runner['record_status'](state, {}, digest_ok, 'starting')
+        os.utime(state, (self.now + 100, self.now + 100))
+        runner['write_json_atomic'](runner['running_path'](state), {
+            'digest': digest_ok, 'thread_id': self.thread_id_2, 'kind': 'limit',
+            'guard_since': self.now + 100,
+        })
+        ok_records = [
+            self.make_record(self.now + 100, 'session_meta', cwd=str(self.project), source='exec',
+                             model_provider='magpie', id=self.thread_id_2),
+            self.make_record(self.now + 100, 'event_msg', type='task_started', turn_id='child-ok'),
+            self.make_record(self.now + 100, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='child-ok'),
+            self.make_record(self.now + 100, 'response_item', type='message', role='user', content=prompt),
+            self.make_record(self.now + 101, 'event_msg', type='token_count'),
+        ]
+        self.write_jsonl(self.child_path(self.thread_id_2), ok_records, mtime=self.now + 101)
+
+        clock['now'] = self.now + 105
+        ticks['count'] = 0
+        printed.clear()
+        launch2 = Mock()
+        show2 = Mock()
+
+        def wait_tick_ok(timeout):
+            if timeout == 0:
+                return False
+            ticks['count'] += 1
+            if ticks['count'] == 1:
+                return False
+            if ticks['count'] == 2:
+                self.write_jsonl(self.child_path(self.thread_id_2), ok_records + [
+                    self.make_record(self.now + 106, 'event_msg', type='task_complete', turn_id='child-ok',
+                                     last_agent_message='全部任务已完成。'),
+                ], mtime=self.now + 106)
+                clock['now'] = self.now + 107
+                return False
+            return True
+
+        with patch.dict(runner['watch'].__globals__, launch=launch2, show_thread=show2,
+                        watch_stdin=lambda: wait_tick_ok), \
+                patch('shutil.which', return_value=None), \
+                patch('time.time', side_effect=lambda: clock['now']), \
+                patch('builtins.print', side_effect=lambda *a, **kw: printed.append(' '.join(map(str, a)))):
+            runner['watch'](self.project, self.root, 'mock', managed=True, show=True,
+                            watch_since_ms=(self.now + 105) * 1000)
+
+        self.assertTrue(any('检测到上次续接会话仍在运行' in line for line in printed), printed)
+        self.assertTrue(any('已核对上次交接，续跑结束。' in line for line in printed), printed)
+        show2.assert_called_once_with(self.thread_id_2)
+        launch2.assert_not_called()
+        self.assertEqual(runner['load_history'](state)[digest_ok], 'completed')
+
+    def test_restart_reconciles_detached_429_and_preserves_retry_metadata(self):
+        source = runner['Session'](self.source_file, self.project)
+        source.read()
+        digest = runner['recovery_id'](source)
+        prompt = source.recovery()[1]
+        state, retry_path = self.state_paths()
+        self.state_dir.mkdir(exist_ok=True)
+
+        # 1. Fresh detached continuation hit 429 during host restart -> schedules retry #1 and resumes same thread.
+        runner['record_status'](state, {}, digest, 'starting')
+        os.utime(state, (self.now, self.now))
+        runner['write_json_atomic'](runner['running_path'](state), {
+            'digest': digest, 'thread_id': self.thread_id, 'kind': 'limit',
+            'source_session_id': source.session_id,
+            'source_relpath': runner['safe_relpath'](self.root / 'sessions', self.source_file),
+            'source_state': runner['thread_snapshot'](self.source_file, source),
+            'guard_since': source.started,
+            'opened': True,
+        })
+        rate_limited_records = [
+            self.make_record(self.now, 'session_meta', cwd=str(self.project), source='vscode',
+                             originator=runner['DESKTOP_ORIGINATOR'], model_provider='magpie', id=self.thread_id),
+            self.make_record(self.now, 'event_msg', type='task_started', turn_id='child-429'),
+            self.make_record(self.now, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='child-429'),
+            self.make_record(self.now, 'response_item', type='message', role='user', content=prompt),
+            self.make_record(self.now + 2, 'event_msg', type='task_complete', turn_id='child-429', error={
+                'message': 'exceeded retry limit, last status: 429 Too Many Requests',
+                'codex_error_info': {'response_too_many_failed_attempts': {'http_status_code': 429}},
+            }),
+        ]
+        self.write_jsonl(self.child_path(), rate_limited_records, mtime=self.now + 2)
+
+        clock = {'now': self.now + 5}
+        ticks = {'count': 0}
+        printed = []
+        launch = Mock()
+
+        def wait_429(timeout):
+            if timeout == 0:
+                return False
+            ticks['count'] += 1
+            if ticks['count'] == 1:
+                return False
+            if ticks['count'] == 2:
+                clock['now'] = self.now + 30
+                return False
+            return True
+
+        with patch.dict(runner['watch'].__globals__, launch=launch, show_thread=Mock(),
+                        watch_stdin=lambda: wait_429), \
+                patch('shutil.which', return_value=None), \
+                patch('time.time', side_effect=lambda: clock['now']), \
+                patch('builtins.print', side_effect=lambda *a, **kw: printed.append(' '.join(map(str, a)))):
+            runner['watch'](self.project, self.root, 'mock', managed=True, show=True,
+                            watch_since_ms=(self.now + 5) * 1000)
+
+        self.assertEqual(printed.count('PIRTEN_RESULT 14'), 1)
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.kwargs['resume_thread'], self.thread_id)
+        self.assertTrue(launch.call_args.kwargs['already_opened'])
+        self.assertEqual(runner['load_history'](state)[digest], 'completed')
+        self.assertFalse(retry_path.exists())
+
+        # 2. Detached retry #2 with abandoned thread hits 429 again without new calls -> advances to attempt #3 and keeps abandoned_threads.
+        abandoned_id = '44444444-4444-4444-8444-444444444444'
+        abandoned_file = self.child_path(abandoned_id)
+        self.write_jsonl(abandoned_file, [
+            self.make_record(self.now + 10, 'session_meta', cwd=str(self.project), source='exec',
+                             model_provider='magpie', id=abandoned_id),
+            self.make_record(self.now + 10, 'event_msg', type='task_started', turn_id='ab-1'),
+            self.make_record(self.now + 10, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='ab-1'),
+            self.make_record(self.now + 10, 'response_item', type='message', role='user', content=prompt),
+            self.make_record(self.now + 11, 'event_msg', type='task_complete', turn_id='ab-1', error={
+                'message': 'exceeded retry limit, last status: 429 Too Many Requests',
+                'codex_error_info': {'response_too_many_failed_attempts': {'http_status_code': 429}},
+            }),
+        ], mtime=self.now + 11)
+        ab_session = runner['Session'](abandoned_file, self.project)
+        ab_session.read()
+        ab_entry = {
+            'id': abandoned_id,
+            'relpath': runner['safe_relpath'](self.root / 'sessions', abandoned_file),
+            'state': runner['thread_snapshot'](abandoned_file, ab_session),
+        }
+        runner['record_status'](state, {}, digest, 'starting')
+        os.utime(state, (self.now + 50, self.now + 50))
+        runner['write_json_atomic'](runner['running_path'](state), {
+            'digest': digest, 'thread_id': self.thread_id_2, 'kind': 'limit',
+            'source_session_id': source.session_id,
+            'source_relpath': runner['safe_relpath'](self.root / 'sessions', self.source_file),
+            'source_state': runner['thread_snapshot'](self.source_file, source),
+            'guard_since': source.started,
+            'opened': True,
+            'attempts': 2,
+            'first_failed_at': self.now + 11,
+            'thread_calls': 2,
+            'abandoned_threads': [ab_entry],
+        })
+        self.write_jsonl(self.child_path(self.thread_id_2), [
+            self.make_record(self.now + 20, 'session_meta', cwd=str(self.project), source='exec',
+                             model_provider='magpie', id=self.thread_id_2),
+            self.make_record(self.now + 20, 'event_msg', type='task_started', turn_id='t1'),
+            self.make_record(self.now + 20, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='t1'),
+            self.make_record(self.now + 20, 'response_item', type='message', role='user', content=prompt),
+            self.make_record(self.now + 21, 'event_msg', type='token_count'),
+            self.make_record(self.now + 22, 'event_msg', type='token_count'),
+            self.make_record(self.now + 23, 'event_msg', type='task_complete', turn_id='t1', error={
+                'message': 'exceeded retry limit, last status: 429 Too Many Requests',
+            }),
+            self.make_record(self.now + 50, 'event_msg', type='task_started', turn_id='t2'),
+            self.make_record(self.now + 50, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='t2'),
+            self.make_record(self.now + 50, 'response_item', type='message', role='user', content=runner['RETRY_PROMPT']),
+            self.make_record(self.now + 52, 'event_msg', type='task_complete', turn_id='t2', error={
+                'message': 'exceeded retry limit, last status: 429 Too Many Requests',
+            }),
+        ], mtime=self.now + 52)
+
+        clock['now'] = self.now + 55
+        ticks['count'] = 0
+        launch_retry3 = Mock()
+        saved_retry_snapshot = {}
+
+        def wait_retry3(timeout):
+            if timeout == 0:
+                return False
+            ticks['count'] += 1
+            if ticks['count'] == 1:
+                saved_retry_snapshot.update(runner['load_retry'](retry_path))
+                return False
+            if ticks['count'] == 2:
+                clock['now'] = self.now + 200
+                return False
+            return True
+
+        with patch.dict(runner['watch'].__globals__, launch=launch_retry3, show_thread=Mock(),
+                        watch_stdin=lambda: wait_retry3), \
+                patch('shutil.which', return_value=None), \
+                patch('time.time', side_effect=lambda: clock['now']), \
+                patch('builtins.print'):
+            runner['watch'](self.project, self.root, 'mock', managed=True, show=False,
+                            watch_since_ms=(self.now + 55) * 1000)
+
+        self.assertEqual(saved_retry_snapshot['attempts'], 3)
+        self.assertEqual(saved_retry_snapshot['first_failed_at'], self.now + 11)
+        self.assertEqual([e['id'] for e in saved_retry_snapshot['abandoned_threads']], [abandoned_id])
+        launch_retry3.assert_called_once()
+        self.assertEqual(launch_retry3.call_args.kwargs['resume_thread'], self.thread_id_2)
+        self.assertEqual(runner['load_history'](state)[digest], 'completed')
+
+        # 3. Handoff 429 cancels with PIRTEN_RESULT 12 if HANDOFF.md changed before any call succeeded.
+        handoff_file = self.project / 'HANDOFF.md'
+        handoff_file.write_text('目标 新版 已完成 验证 下一步 约束', encoding='utf-8')
+        old_digest = 'c' * 64
+        runner['record_status'](state, {}, old_digest, 'starting')
+        os.utime(state, (self.now + 300, self.now + 300))
+        runner['write_json_atomic'](runner['running_path'](state), {
+            'digest': old_digest, 'thread_id': self.thread_id, 'kind': 'handoff',
+            'handoff_mtime': self.now + 290, 'guard_since': self.now + 290,
+        })
+        self.write_jsonl(self.child_path(), [
+            self.make_record(self.now + 300, 'session_meta', cwd=str(self.project), source='exec',
+                             model_provider='magpie', id=self.thread_id),
+            self.make_record(self.now + 300, 'event_msg', type='task_started', turn_id='h1'),
+            self.make_record(self.now + 300, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='h1'),
+            self.make_record(self.now + 300, 'response_item', type='message', role='user', content=runner['PROMPT']),
+            self.make_record(self.now + 301, 'event_msg', type='task_complete', turn_id='h1', error={
+                'message': 'exceeded retry limit, last status: 429 Too Many Requests',
+            }),
+        ], mtime=self.now + 301)
+        child_h = runner['Session'](self.child_path(), self.project)
+        child_h.read()
+        out_h = []
+        history_h = {old_digest: 'starting'}
+        with patch('time.time', return_value=self.now + 305), \
+                patch('builtins.print', side_effect=lambda *a, **kw: out_h.append(' '.join(map(str, a)))):
+            res = runner['reconcile_rate_limit'](
+                state, retry_path, history_h, self.project, self.root / 'sessions', handoff_file, child_h, True, False)
+        self.assertIsNone(res)
+        self.assertIn('PIRTEN_RESULT 12', out_h)
+        self.assertEqual(history_h[old_digest], 'failed')
+        self.assertFalse(retry_path.exists())
