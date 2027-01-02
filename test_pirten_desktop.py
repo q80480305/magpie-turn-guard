@@ -76,6 +76,16 @@ class DesktopAgentTests(unittest.TestCase):
     def scan(self):
         return guard['discover_projects'](self.home, {self.project}, self.cache, self.now)
 
+    def test_goal_controller_has_exclusive_handoff_ownership(self):
+        self.handoff()
+        self.write(end=CONFIRM, originator='magpie_project_goals')
+        self.write(name=str(uuid4()), end='limit', originator='magpie_project_goals')
+        self.assertFalse(self.scan())
+        self.watch()
+        self.launch.assert_not_called()
+        self.write(name=str(uuid4()), prompt='magpie_project_goals', originator='codex_cli_rs')
+        self.assertTrue(self.scan())
+
     def watch(self, restart=False):
         polls = iter([False, False, True])
         out = io.StringIO()

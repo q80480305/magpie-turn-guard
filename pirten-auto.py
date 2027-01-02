@@ -98,7 +98,11 @@ def same_project(cwd, project):
 
 
 def supported_source(meta):
-    return (meta.get('source') in ('cli', 'vscode', 'exec', 'appServer')
+    # A persistent GOAL controller owns these App Server threads, including its
+    # one-shot workers. Launching a second successor here would lose the goal
+    # and the controller's concurrency accounting. Never infer this from a prompt.
+    return (meta.get('originator') != 'magpie_project_goals'
+            and meta.get('source') in ('cli', 'vscode', 'exec', 'appServer')
             and not meta.get('forked_from_id') and not meta.get('parent_thread_id')
             and not meta.get('subagent_history_start_ordinal')
             and (not meta.get('session_id') or meta.get('session_id') == meta.get('id')))

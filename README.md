@@ -155,6 +155,8 @@ ConvertTo-Json -InputObject $tasks -Compress | python -X utf8 -B $guard --new-th
 
 ### 项目识别与交接文件
 
+持续 GOAL 的外部控制器若自行负责派发和交接，请在专用 Codex App Server 连接上用 `magpie_project_goals` 作为 `initialize.clientInfo.name`。百轮守护根据会话元数据中的 `originator` 让该控制器独占这些会话的续接，避免生成第二个没有 GOAL 的后继。此约定不会自动启动控制器，网关的供应商保护保持生效。同一项目内使用其他客户端创建的对话仍按现有配置处理。
+
 插件每 3 秒核对本机 Codex 的 `config.toml` 和近期会话，使用 `CODEX_HOME`（默认 `~/.codex`）。只处理明确受信任的 Git 根目录。桌面记录为 `openai` 时还会核对 `openai_base_url` 与 `model_providers.magpie.base_url` 是否指向同协议、同主机和端口的回环地址，路径分别为 `/backend-api/codex` 与 `/v1`，并要求明确的 `pirten/` 模型。聚合路由和其他别名不触发自动交接。
 
 - 项目监听启动时，插件用 Python 更新项目 `AGENTS.md` 内已有的托管规则块。全局和项目都缺少规则时会追加项目规则，已有手写规则保留。关闭开关后规则保留。
