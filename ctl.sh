@@ -56,7 +56,7 @@ usage() {
                                  清理旧版写入的 8 个会话轮换请求头模板（省略供应商 ID 时自动清理所有残留）
   ./ctl.sh pirten-handoff [--fix-config] [--claude] [--project [目录]] [--check] [--remove]
                                  安装/检查 Pirten 85% 交接预警与 HANDOFF.md 规则
-                                 GPT 111 轮 / 119 次调用 / 340K 输入，Gemini 119 轮 / 119 次调用 / 850K 输入
+                                 GPT 85 轮 / 85 次调用 / 212500 输入，Gemini 119 轮 / 119 次调用 / 850K 输入
   ./ctl.sh pack [输出路径.zip]    打包生成干净无隐私残留的离线分享压缩包 (.zip)
   ./ctl.sh uninstall [--purge]   卸载插件并自动清理全部配置与缓存残留；
                                  加 --purge 会连同当前插件源码目录一并彻底删除

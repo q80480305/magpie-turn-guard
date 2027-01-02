@@ -637,11 +637,11 @@ async function copyTextWithFeedback(text, okLabel, statusId = "pirten-copy-statu
   }, 3000)
 }
 
-const GPT_LIMITS = { turns: 130, calls: 140, tokens: 400000 }
+const GPT_LIMITS = { turns: 100, calls: 100, tokens: 250000 }
 const GEMINI_LIMITS = { turns: 140, calls: 140, tokens: 1000000 }
 
 function healthLimits(inputLimit) {
-  // Older GPT snapshots may report 250K or omit the limit.
+  // Older GPT snapshots may report 400K or omit the limit.
   return inputLimit === GEMINI_LIMITS.tokens ? GEMINI_LIMITS : GPT_LIMITS
 }
 

@@ -1219,7 +1219,7 @@ function pirtenMetrics(body, model) {
   return {
     turns: segmentResponsesInput(body.input).turns.length,
     tokens: estimatePirtenTokens(body),
-    limit: /(?:^|\/)gemini(?:[._-]|$)/i.test(model) ? 1000000 : 400000,
+    limit: /(?:^|\/)gemini(?:[._-]|$)/i.test(model) ? 1000000 : 250000,
   }
 }
 
@@ -1241,9 +1241,8 @@ export function sessionMetrics(body, ctx) {
 }
 
 function pirtenHandoffLevel({ turns, tokens, limit }, calls) {
-  // Compare each counter with its own cap. GPT reaches 85% at 111 turns or 119 calls.
-  const turnLimit = limit === 1000000 ? 140 : 130
-  const countRatio = Math.max(turns / turnLimit, calls / 140)
+  const countLimit = limit === 1000000 ? 140 : 100
+  const countRatio = Math.max(turns / countLimit, calls / countLimit)
   const inputRatio = tokens / limit
   if (countRatio >= 0.90 || inputRatio >= 0.88) return 3
   if (countRatio >= 0.85 || inputRatio >= 0.85) return 2

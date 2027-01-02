@@ -42,8 +42,8 @@ function markReady(entry) {
 function watcherMessage(entry, line) {
   if (/^PIRTEN_COUNT \d+ \d+ \d+ \d+(?: (?:250000|400000|1000000)(?: \d+)?)?$/.test(line)) {
     const [, recorded, counted, inputTokens, outstanding, reportedLimit, assistantTurns = -1] = line.split(' ').map(Number)
-    // Older watchers reported 250K for GPT or omitted the limit entirely.
-    const inputLimit = reportedLimit === 1000000 ? 1000000 : 400000
+    // Older watchers reported 400K for GPT or omitted the limit entirely.
+    const inputLimit = reportedLimit === 1000000 ? 1000000 : 250000
     entry.metrics = { recorded, counted, inputTokens, outstanding, inputLimit, assistantTurns }
     listenerStatus()
     return
