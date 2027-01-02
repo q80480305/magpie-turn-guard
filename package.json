@@ -1,8 +1,8 @@
 {
   "name": "magpie-turn-guard",
-  "version": "1.5.10",
+  "version": "1.5.11",
   "main": "./server.js",
-  "description": "Magpie gateway middleware with per-provider turn-count folding, token-budget folding, and Pirten compliant protection.",
+  "description": "Magpie gateway middleware with per-provider request size, turn and token budgets, and history protection for Xingchi and Pirten.",
   "type": "module",
   "files": [
     "turn-guard.middleware.js",
@@ -36,8 +36,8 @@
   "magpie": {
     "name": "百轮守护 (Turn Guard)",
     "summary": {
-      "en": "Per-provider turn and token limits, full history forwarding for Xingchi, and Pirten handoff support.",
-      "zh": "按供应商配置轮数或 token 压缩，支持星驰原样转发、Pirten 合规保护与交接提醒。"
+      "en": "Per-provider request size, turn and token budgets, full history forwarding for Xingchi, and Pirten handoff support.",
+      "zh": "按供应商配置请求体大小、轮数或 token 预算，支持星驰原样转发、Pirten 合规保护与交接提醒。"
     },
     "hooks": "./health.hooks.js",
     "middleware": "./turn-guard.middleware.js",
@@ -69,6 +69,8 @@
       "handoffKeepTurns": 12,
       "openMindsTokenBudget": 260000,
       "openMindsFoldStep": 50000,
+      "maxBodyKiB": 1024,
+      "providerBodyKiB": {},
       "pirtenRedactionEnabled": true,
       "pirtenOutputLimitEnabled": true,
       "tokenProviders": ["openminds"],

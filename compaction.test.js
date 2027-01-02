@@ -278,7 +278,7 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     const logCtx = {
       provider: { id: "pirten" },
       protocol: "responses",
-      options: { providers: ["pirten"], pirtenGuardEnabled: true, pirtenOutputLimitEnabled: false, logCompactions: true },
+      options: { providers: ["pirten"], pirtenGuardEnabled: true, pirtenOutputLimitEnabled: false, logCompactions: true, maxBodyKiB: 0 },
     }
     assert.equal(onProvider({ input: history(110) }, logCtx), undefined)
     assert.equal(logged.length, 0)
@@ -390,7 +390,7 @@ test("budget recheck counts protected content and reports an irreducible overrun
 test('Pirten applies each model’s input and turn limits at the exact thresholds', t => {
   const logs = []
   t.mock.method(console, 'log', message => logs.push(message))
-  const context = { ...ctx, options: { ...ctx.options, logCompactions: true, pirtenOutputLimitEnabled: false } }
+  const context = { ...ctx, options: { ...ctx.options, logCompactions: true, pirtenOutputLimitEnabled: false, maxBodyKiB: 0 } }
   for (const [model, limit, prepare, handoff, urgent, turns, urgentTurns] of [
     ['pirten/gpt-5', 400000, 256000, 340000, 352000, 111, 117],
     ['pirten/Gemini-3-pro', 1000000, 640000, 850000, 880000, 119, 126],

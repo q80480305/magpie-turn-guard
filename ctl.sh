@@ -610,6 +610,8 @@ opts = found.get("options") or {
     "pirtenRedactionEnabled": True,
     "pirtenOutputLimitEnabled": True,
     "tokenProviders": ["openminds"],
+    "maxBodyKiB": 1024,
+    "providerBodyKiB": {},
     "providers": [],
 }
 print(f"当前配置: {json.dumps(opts, ensure_ascii=False)}")

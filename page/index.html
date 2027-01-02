@@ -14,7 +14,7 @@
       <div class="hero-main">
         <div class="title-row">
           <h1>百轮守护</h1>
-          <span class="version-badge">v1.5.10</span>
+          <span class="version-badge">v1.5.11</span>
           <span id="status-pill" class="pill pill-on">已启用</span>
           <span id="autosave-badge" class="autosave-badge" aria-live="polite">更改自动保存</span>
         </div>
@@ -57,7 +57,7 @@
           <span>启用 token 守护</span>
         </label>
       </div>
-      <p class="policy-desc">适合 OpenMinds 等限制上下文大小的供应商。仅处理 Responses 请求。</p>
+      <p class="policy-desc">适合 OpenMinds 等限制上下文大小的供应商。token 估算仅处理 Responses 请求。</p>
       <div id="token-provider-chips" class="chips" role="group" aria-label="按 token 压缩的供应商"></div>
       <div class="field-grid">
         <div class="field">
@@ -194,6 +194,26 @@
       </div>
     </section>
 
+    <section class="card" aria-labelledby="body-heading">
+      <h2 id="body-heading">请求体大小保护</h2>
+      <p class="policy-desc">切换供应商后，按实际接收请求的供应商检查 JSON 大小。超出预算时折叠较早的完整轮次。星驰、Pirten 和无法安全折叠的请求只在日志中提示交接。</p>
+      <div class="field-grid">
+        <div class="field">
+          <label for="body-kib">默认请求体预算</label>
+          <div class="input-row">
+            <input type="number" id="body-kib" min="0" max="1048576" step="1" value="1024" aria-describedby="body-hint">
+            <span class="unit">KiB</span>
+          </div>
+          <p class="hint" id="body-hint">1024 KiB 等于 1 MiB。填 0 关闭默认大小检查。</p>
+        </div>
+        <div class="field">
+          <label for="provider-body-kib">单独设置供应商预算（可选）</label>
+          <input type="text" id="provider-body-kib" placeholder="例如 relay=768, openminds=2048" aria-describedby="provider-body-hint" spellcheck="false">
+          <p class="hint" id="provider-body-hint">按「供应商 ID=KiB」填写，多个用逗号分隔。填 0 可单独关闭。仅对生效范围内的供应商有效。</p>
+        </div>
+      </div>
+    </section>
+
     <section class="card">
       <h2>通用设置</h2>
       <div class="field-grid compact-top">
@@ -211,11 +231,11 @@
       <div class="toggles-row">
         <label class="check-item">
           <input type="checkbox" id="rotate-cache-key" checked>
-          <span>压缩后轮换缓存键 <code>prompt_cache_key</code>（仅按轮数 / 按 token 压缩生效，不影响 Pirten）</span>
+          <span>Responses 按轮数、token 或请求体大小折叠后轮换缓存键 <code>prompt_cache_key</code>（星驰和 Pirten 保留原键）</span>
         </label>
         <label class="check-item">
           <input type="checkbox" id="log-compactions" checked>
-          <span>在 <code>magpie log</code> 记录压缩与脱敏摘要，不记录对话正文或敏感明文</span>
+          <span>在 <code>magpie log</code> 记录压缩、请求体超限提示与脱敏摘要，不记录对话正文或敏感明文</span>
         </label>
       </div>
     </section>

@@ -170,7 +170,7 @@ async function exerciseWatcher(t, interrupt) {
 }
 
 
-test('settings keep Pirten aliases and Xingchi out of both folding groups', () => {
+function settingsForm() {
   const html = readFileSync(new URL('./page/index.html', import.meta.url), 'utf8')
   const fields = {}
   for (const [, id] of html.matchAll(/id="([\w-]+)"/g)) {
@@ -181,7 +181,31 @@ test('settings keep Pirten aliases and Xingchi out of both folding groups', () =
     createElement: () => ({ setAttribute() {}, addEventListener() {} }),
   }
   const source = readFileSync(new URL('./page/app.js', import.meta.url), 'utf8')
-  const ui = runInNewContext(source.replace(/\ninit\(\)\s*$/, '\n({ fillForm, collectForm })'), { document })
+  const ui = runInNewContext(source.replace(/\ninit\(\)\s*$/, '\n({ fillForm, collectForm, bodyBudgets })'), { document })
+  return { fields, ui }
+}
+
+test('body budget settings preserve zero, validate overrides and load legacy options', () => {
+  const { fields, ui } = settingsForm()
+  ui.fillForm({ providers: ['demo'] })
+  assert.equal(ui.collectForm().maxBodyKiB, 1024)
+  assert.equal(fields['provider-body-kib'].value, '')
+  ui.fillForm({ maxBodyKiB: 0, providerBodyKiB: { Demo: 800, wide: 0 } })
+  assert.equal(ui.collectForm().maxBodyKiB, 0)
+  assert.equal(fields['provider-body-kib'].value, 'demo=800, wide=0')
+  fields['provider-body-kib'].value = 'Demo = 384， Other=0'
+  assert.deepEqual({ ...ui.collectForm().providerBodyKiB }, { demo: 384, other: 0 })
+  for (const invalid of ['demo', 'demo=-1', 'a=1,a=2', 'a=1.5', '*=512', 'a=1048577']) {
+    fields['provider-body-kib'].value = invalid
+    assert.equal(ui.bodyBudgets(), null)
+  }
+  fields['provider-body-kib'].value = ''
+  fields['body-kib'].value = '-1'
+  assert.equal(ui.bodyBudgets(), null)
+})
+
+test('settings keep Pirten aliases and Xingchi out of both folding groups', () => {
+  const { fields, ui } = settingsForm()
   ui.fillForm({ providers: ['pirten'], pirtenAutoEnabled: true, pirtenAutoProject: '/legacy' })
   assert.equal(ui.collectForm().pirtenAutoEnabled, true)
   assert.equal('pirtenAutoProject' in ui.collectForm(), false)

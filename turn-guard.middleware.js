@@ -11,6 +11,7 @@ const DEFAULT_OPTIONS = {
   handoffKeepTurns: 12,
   openMindsTokenBudget: 260000,
   openMindsFoldStep: 50000,
+  maxBodyKiB: 1024,
   turnGuardEnabled: true,
   openMindsEnabled: true,
   pirtenGuardEnabled: true,
@@ -117,6 +118,39 @@ function clampInt(val, fallback, min, max) {
   const n = typeof val === "number" ? Math.trunc(val) : parseInt(String(val ?? ""), 10)
   if (!Number.isFinite(n)) return fallback
   return Math.max(min, Math.min(max, n))
+}
+
+// A provider switch starts with the client's full history. Resolve the budget
+// from the final route, never from the model prefix or the previous request.
+function bodyLimitBytes(raw, providerId) {
+  const valid = n => Number.isSafeInteger(n) && n >= 0 && n <= 1048576
+  const overrides = raw?.providerBodyKiB
+  if (providerId && overrides && typeof overrides === "object" && !Array.isArray(overrides)) {
+    for (const key of Object.keys(overrides)) {
+      if (key.trim().toLowerCase() === providerId && valid(overrides[key])) return overrides[key] * 1024
+    }
+  }
+  return (valid(raw?.maxBodyKiB) ? raw.maxBodyKiB : DEFAULT_OPTIONS.maxBodyKiB) * 1024
+}
+
+// Count the serialized request including JSON escapes, tools, images and
+// encrypted fields. The gateway VM doesn't always provide Buffer/TextEncoder.
+function jsonBytes(value) {
+  const text = JSON.stringify(value)
+  if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(text).length
+  let bytes = text.length
+  const first = text.search(/[^\x00-\x7f]/)
+  if (first === -1) return bytes
+  for (let i = first; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code < 0x80) continue
+    if (code < 0x800) bytes++
+    else {
+      bytes += 2
+      if (code >= 0xd800 && code <= 0xdbff && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) i++
+    }
+  }
+  return bytes
 }
 
 function normalizeHostPattern(raw) {
@@ -658,49 +692,99 @@ function buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedIt
   return { ...body, input: prefix.concat([digestItem], keptTail) }
 }
 
+// Only complete turns can go. Start at the earliest cut that could possibly
+// fit, then account for the actual summary, cache key and remaining envelope.
+function fitBody(items, turns, cuts, minimumCut, protectedItems, opts, build, useTokens = false) {
+  const log = opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function"
+  let start = turns[0].modelStart
+  let remaining = opts.bodyBytes
+  let overhead = 0
+  let attempts = 0
+  for (const cut of cuts) {
+    const end = turns[cut - 1].afterToolsEnd
+    for (; start <= end; start++) {
+      if (!protectedItems.has(start)) remaining -= jsonBytes(items[start] ?? null) + 1 // array comma
+    }
+    if (cut < minimumCut || remaining >= opts.bodyLimit) continue
+    // Bound reserialization on pathological histories of many tiny turns.
+    const last = cut === cuts[cuts.length - 1]
+    if (!last && (attempts >= 5 || remaining + overhead > opts.bodyLimit)) continue
+    let result = build(cut, opts)
+    let bytes = jsonBytes(result)
+    overhead = bytes - remaining
+    attempts++
+    if (last && opts.maxDigestChars > 2000 && (bytes > opts.bodyLimit ||
+        (useTokens && estimateTokens(result) > opts.openMindsTokenBudget))) {
+      result = build(cut, { ...opts, maxDigestChars: 2000 })
+      bytes = jsonBytes(result)
+    }
+    if (bytes > opts.bodyLimit) continue
+    if (useTokens && estimateTokens(result) > opts.openMindsTokenBudget) {
+      if (!last) continue
+      if (log) console.log("[magpie-turn-guard] over budget after fold: protected content retained")
+    }
+    if (log) console.log(`[magpie-turn-guard] 请求体按字节折叠 ${opts.bodyBytes} → ${bytes} B，预算 ${opts.bodyLimit / 1024} KiB`)
+    return result
+  }
+  return undefined
+}
+
 function compactResponsesBody(body, opts, ctx, useTokens) {
   if (!body || !Array.isArray(body.input) || body.input.length === 0) return undefined
   const input = body.input
   const { firstModelIdx, turns } = segmentResponsesInput(input)
 
   const totalTurns = turns.length
-  if (firstModelIdx < 0 || (!useTokens && totalTurns <= opts.maxTurns)) return undefined
+  if (firstModelIdx < 0 || (!opts.byteFold && !useTokens && totalTurns <= opts.maxTurns)) return undefined
 
   const protectedItems = new Set()
-  const retainedInstructions = selectRetainedInstructions(input, firstModelIdx, input.length)
+  const retainedInstructions = opts.byteFold ? new Map() : selectRetainedInstructions(input, firstModelIdx, input.length)
   let cutTurns
   const stride = Math.max(5, opts.maxTurns - opts.keepRecentTurns)
-  if (useTokens) {
+  if (useTokens || opts.byteFold) {
     let latestUser = -1
     for (let index = firstModelIdx; index < input.length; index++) {
       const role = input[index] && input[index].role
       if (role === "user") latestUser = index
+      if (opts.byteFold && (role === "system" || role === "developer" || input[index]?.type === "compaction")) {
+        protectedItems.add(index)
+      }
     }
     for (const index of retainedInstructions.keys()) protectedItems.add(index)
     if (latestUser >= 0) protectedItems.add(latestUser)
+  }
+  if (useTokens) {
     cutTurns = tokenBudgetCut(body, turns, protectedItems, opts)
   } else {
-    const batches = Math.ceil((totalTurns - opts.maxTurns) / stride)
+    const batches = Math.max(0, Math.ceil((totalTurns - opts.maxTurns) / stride))
     cutTurns = Math.min(totalTurns - 1, batches * stride)
   }
-  if (!cutTurns) return undefined
+  if (!cutTurns && !opts.byteFold) return undefined
   const cuts = safeTurnCuts(input, turns)
   const log = opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function"
   if (!cuts.length) {
-    if (log) console.log("[magpie-turn-guard] skipped fold: no safe tool boundary")
+    if (log && !opts.byteFold) console.log("[magpie-turn-guard] skipped fold: no safe tool boundary")
     return undefined
   }
   let position = 0
   while (position + 1 < cuts.length && cuts[position + 1] <= cutTurns) position++
   if (!useTokens && totalTurns - cuts[position] > opts.maxTurns && position + 1 < cuts.length) position++
-  let nextBody, segment
+  const build = (cut, settings) => {
+    const epoch = opts.byteFold ? "bytes-" + cut : useTokens ? "tokens-" + cut : Math.ceil(cut / stride)
+    const result = buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cut, epoch, settings, retainedInstructions)
+    if (opts.rotateCacheKey && typeof result.prompt_cache_key === "string" && result.prompt_cache_key) {
+      result.prompt_cache_key += "-ep" + epoch
+    }
+    return result
+  }
+  if (opts.byteFold) {
+    const minimum = useTokens ? Math.min(cutTurns, cuts[cuts.length - 1]) : cuts[position]
+    return fitBody(input, turns, cuts, minimum, protectedItems, opts, build, useTokens)
+  }
+  let nextBody
   while (true) {
     cutTurns = cuts[position]
-    segment = useTokens ? "tokens-" + cutTurns : Math.ceil(cutTurns / stride)
-    nextBody = buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, segment, opts, retainedInstructions)
-    if (opts.rotateCacheKey && typeof nextBody.prompt_cache_key === "string" && nextBody.prompt_cache_key) {
-      nextBody.prompt_cache_key += "-ep" + segment
-    }
+    nextBody = build(cutTurns, opts)
     if (!useTokens) break
     const size = estimateTokens(nextBody)
     if (size <= opts.openMindsTokenBudget) break
@@ -717,13 +801,14 @@ function compactResponsesBody(body, opts, ctx, useTokens) {
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
     const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
     const mdl = body.model || (ctx && ctx.model) || ""
+    const segment = useTokens ? "tokens-" + cutTurns : Math.ceil(cutTurns / stride)
     console.log(`[magpie-turn-guard] ${ opts.mode }: ${ prov } (${ mdl }) ${ totalTurns } -> ${ keptTurns } turns (epoch ${ segment }, folded 1..${ cutTurns })`)
   }
 
   return nextBody
 }
 
-function segmentChatMessages(msgs) {
+function segmentChatMessages(msgs, anthropic = false) {
   let firstModelIdx = -1
   const turns = []
   let index = 0
@@ -740,7 +825,9 @@ function segmentChatMessages(msgs) {
     let afterToolsEnd = modelEnd
     let scan = index
     while (scan < msgs.length && (!msgs[scan] || msgs[scan].role !== "assistant")) {
-      if (msgs[scan] && (msgs[scan].role === "tool" || msgs[scan].role === "function")) afterToolsEnd = scan
+      const message = msgs[scan]
+      const output = anthropic ? hasAnthropicToolResult(message) : message?.role === "tool" || message?.role === "function"
+      if (output) afterToolsEnd = scan
       scan++
     }
     turns.push({ modelStart, modelEnd, afterToolsEnd })
@@ -749,7 +836,7 @@ function segmentChatMessages(msgs) {
   return { firstModelIdx, turns }
 }
 
-function buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts) {
+function buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts, protectedItems) {
   const rawCutIdx = turns[cutTurns - 1].afterToolsEnd + 1
   const foldedCallIds = new Set()
   for (let index = firstModelIdx; index < rawCutIdx; index++) {
@@ -762,8 +849,12 @@ function buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, 
     }
   }
 
-  const foldedMsgs = msgs.slice(firstModelIdx, rawCutIdx)
+  const foldedMsgs = []
   const keptTail = []
+  for (let index = firstModelIdx; index < rawCutIdx; index++) {
+    if (protectedItems?.has(index)) keptTail.push(msgs[index])
+    else foldedMsgs.push(msgs[index])
+  }
   for (let index = rawCutIdx; index < msgs.length; index++) {
     const message = msgs[index]
     if (message && message.role === "tool" && typeof message.tool_call_id === "string" && foldedCallIds.has(message.tool_call_id)) {
@@ -814,22 +905,77 @@ function buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, 
   return { ...body, messages: prefix.concat([{ role: "user", content: digest }], keptTail) }
 }
 
-function compactChatBody(body, opts, ctx) {
-  if (!body || !Array.isArray(body.messages) || body.messages.length === 0) return undefined
-  const msgs = body.messages
-  const { firstModelIdx, turns } = segmentChatMessages(msgs)
+// Check client tool pairs before introducing an additional byte-based cut.
+function safeMessageCuts(msgs, turns, anthropic) {
+  const pending = new Set()
+  const seen = new Set()
+  const cuts = []
+  let turn = 0
+  let legacyCall = null
+  for (let i = 0; i < msgs.length; i++) {
+    const message = msgs[i]
+    if (!message) return []
+    if (message.function_call) {
+      if (legacyCall || !message.function_call.name) return []
+      legacyCall = message.function_call.name
+    }
+    if (message.role === "function") {
+      if (!legacyCall || message.name !== legacyCall) return []
+      legacyCall = null
+    }
+    const parts = anthropic ? message.content : message.tool_calls
+    if (Array.isArray(parts)) {
+      // A single user message can carry both tool results and a new request.
+      // Keep the entire exchange together, including the original user blocks.
+      if (anthropic && hasAnthropicToolResult(message) && parts.some(part => part?.type !== "tool_result")) return cuts
+      for (const part of parts) {
+        if (anthropic && part?.type === "tool_result") {
+          if (!pending.delete(part.tool_use_id)) return []
+        } else if (!anthropic || part?.type === "tool_use") {
+          if (typeof part?.id !== "string" || !part.id.trim() || seen.has(part.id)) return []
+          pending.add(part.id)
+          seen.add(part.id)
+        }
+      }
+    }
+    if (!anthropic && message.role === "tool" && !pending.delete(message.tool_call_id)) return []
+    if (turn < turns.length && i === turns[turn].afterToolsEnd) {
+      turn++
+      if (!legacyCall && !pending.size && turn < turns.length) cuts.push(turn)
+    }
+  }
+  return cuts
+}
 
+function compactMessages(body, opts, ctx, anthropic, useTokens) {
+  const msgs = body.messages
+  if (!Array.isArray(msgs) || !msgs.length) return undefined
+  const { firstModelIdx, turns } = segmentChatMessages(msgs, anthropic)
   const totalTurns = turns.length
-  if (totalTurns <= opts.maxTurns || firstModelIdx < 0) return undefined
+  if (totalTurns < 2 || (!opts.byteFold && (useTokens || totalTurns <= opts.maxTurns))) return undefined
 
   const stride = Math.max(5, opts.maxTurns - opts.keepRecentTurns)
-  const epoch = Math.ceil((totalTurns - opts.maxTurns) / stride)
+  const epoch = useTokens ? 0 : Math.max(0, Math.ceil((totalTurns - opts.maxTurns) / stride))
   const cutTurns = Math.max(1, Math.min(totalTurns - 1, epoch * stride))
-  const keptTurns = totalTurns - cutTurns
-  const nextBody = buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts)
+  const build = anthropic ? buildFoldedAnthropicBody : buildFoldedChatBody
+  if (opts.byteFold) {
+    const cuts = safeMessageCuts(msgs, turns, anthropic)
+    if (!cuts.length) return undefined
+    const protectedItems = new Set()
+    let latestUser = -1
+    for (let i = firstModelIdx; i < msgs.length; i++) {
+      const role = msgs[i]?.role
+      if (role === "system" || role === "developer") protectedItems.add(i)
+      if (role === "user" && !(anthropic && hasAnthropicToolResult(msgs[i]))) latestUser = i
+    }
+    if (latestUser >= 0) protectedItems.add(latestUser)
+    return fitBody(msgs, turns, cuts, Math.min(cutTurns, cuts[cuts.length - 1]), protectedItems, opts,
+      (cut, settings) => build(body, msgs, firstModelIdx, turns, cut, "bytes-" + cut, settings, protectedItems))
+  }
+  const nextBody = build(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts)
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
-    const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
-    console.log(`[magpie-turn-guard] chat ${ opts.mode }: ${ prov } ${ totalTurns } -> ${ keptTurns } turns (epoch ${ epoch })`)
+    const prov = ctx.provider.id || "upstream"
+    console.log(`[magpie-turn-guard] ${anthropic ? "anthropic" : "chat"} ${opts.mode}: ${prov} ${totalTurns} -> ${totalTurns - cutTurns} turns (epoch ${epoch})`)
   }
   return nextBody
 }
@@ -842,41 +988,15 @@ function hasAnthropicToolResult(msg) {
   return false
 }
 
-function compactAnthropicBody(body, opts, ctx) {
-  if (!body || !Array.isArray(body.messages) || body.messages.length === 0) return undefined
-  const msgs = body.messages
-  let firstModelIdx = -1
-  const turns = []
-  let i = 0
-  while (i < msgs.length) {
-    if (!msgs[i] || msgs[i].role !== "assistant") {
-      i++
-      continue
-    }
-    if (firstModelIdx < 0) firstModelIdx = i
-    const modelStart = i
-    while (i < msgs.length && msgs[i] && msgs[i].role === "assistant") i++
-    const modelEnd = i - 1
-    let afterToolsEnd = modelEnd
-    let j = i
-    while (j < msgs.length && (!msgs[j] || msgs[j].role !== "assistant")) {
-      if (hasAnthropicToolResult(msgs[j])) afterToolsEnd = j
-      j++
-    }
-    turns.push({ modelStart, modelEnd, afterToolsEnd })
-    i = j
-  }
-
+function buildFoldedAnthropicBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts, protectedItems) {
   const totalTurns = turns.length
-  if (totalTurns <= opts.maxTurns || firstModelIdx < 0) return undefined
-
-  const stride = Math.max(5, opts.maxTurns - opts.keepRecentTurns)
-  const epoch = Math.ceil((totalTurns - opts.maxTurns) / stride)
-  const cutTurns = Math.max(1, Math.min(totalTurns - 1, epoch * stride))
   const rawCutIdx = turns[cutTurns - 1].afterToolsEnd + 1
-
-  const foldedMsgs = msgs.slice(firstModelIdx, rawCutIdx)
-  const keptTail = msgs.slice(rawCutIdx)
+  const foldedMsgs = []
+  const keptTail = []
+  for (let i = firstModelIdx; i < msgs.length; i++) {
+    if (i >= rawCutIdx || protectedItems?.has(i)) keptTail.push(msgs[i])
+    else foldedMsgs.push(msgs[i])
+  }
   const userSteers = []
   const assistantNotes = []
   for (let k = 0; k < foldedMsgs.length; k++) {
@@ -902,14 +1022,14 @@ function compactAnthropicBody(body, opts, ctx) {
   const digest = lines.join("\n\n").slice(0, opts.maxDigestChars)
 
   // Maintain strict user/assistant alternation required by Anthropic Messages API.
-  const merged = msgs.slice(0, firstModelIdx).map((m) => ({ ...m }))
+  const merged = msgs.slice(0, firstModelIdx)
   const appendUserText = (txt) => {
     const last = merged.length > 0 ? merged[merged.length - 1] : null
     if (last && last.role === "user") {
       if (typeof last.content === "string") {
-        last.content = last.content + "\n\n" + txt
+        merged[merged.length - 1] = { ...last, content: last.content + "\n\n" + txt }
       } else if (Array.isArray(last.content)) {
-        last.content = last.content.concat([{ type: "text", text: txt }])
+        merged[merged.length - 1] = { ...last, content: last.content.concat([{ type: "text", text: txt }]) }
       }
     } else {
       merged.push({ role: "user", content: [{ type: "text", text: txt }] })
@@ -920,16 +1040,16 @@ function compactAnthropicBody(body, opts, ctx) {
     const item = keptTail[k]
     const last = merged.length > 0 ? merged[merged.length - 1] : null
     if (item && item.role === "user" && last && last.role === "user" && !hasAnthropicToolResult(item)) {
-      appendUserText(extractPartsText(item.content, 4000))
+      if (typeof item.content === "string") appendUserText(item.content)
+      else {
+        const existing = Array.isArray(last.content) ? last.content : [{ type: "text", text: last.content }]
+        merged[merged.length - 1] = { ...last, content: existing.concat(item.content) }
+      }
     } else {
       merged.push(item)
     }
   }
 
-  if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
-    const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
-    console.log(`[magpie-turn-guard] anthropic ${ opts.mode }: ${ prov } ${ totalTurns } -> ${ keptTurns } turns (epoch ${ epoch })`)
-  }
   return { ...body, messages: merged }
 }
 
@@ -1219,10 +1339,31 @@ export function onRequest(body, ctx) {
 
 export const events = ["error", "response.failed", "response.incomplete"]
 
+const bodyTooLarge = /(?:body|payload|entity|content|request)[ _-]+(?:is[ _-]+)?too[ _-]+large|(?:body|payload)[ _-]+(?:size[ _-]+)?(?:limit[ _-]+)?exceed(?:s|ed)|请求体(?:大小)?(?:过大|超限|超过)|body\s*过大|\bHTTP\s+413\b/i
+
+function bodyAdvice(route) {
+  if (route === "xingchi") return "请保存进度，用 /new 新开会话交接。"
+  if (route === "pirten") return "请保存进度，通过 HANDOFF.md 在新会话交接。"
+  return "请检查目标供应商的请求体预算，缩小附件或在新会话交接。"
+}
+
+function warnBodySize(bytes, limit, route) {
+  console.log(`[magpie-turn-guard] 请求体 ${Math.ceil(bytes / 1024)} KiB 超过预算 ${limit / 1024} KiB，保留完整历史。${bodyAdvice(route)}`)
+}
+
 function reportFailure(error, ctx) {
   if (!ctx?.state?.guardReport || !error) return
   const message = typeof error === "string" ? error
     : [error.code, error.type, error.message].filter(v => typeof v === "string").join(" ")
+  const status = Number(ctx.status >= 400 ? ctx.status : error.status || error.status_code)
+  const otherLimit = [401, 403, 429].includes(status) || /context_length_exceeded|rate_limit|too_many_requests/i.test(message)
+  if (status === 413 || (!otherLimit && bodyTooLarge.test(message))) {
+    const label = status === 413 ? "HTTP 413 请求体过大" : "请求体过大"
+    console.log(`[magpie-turn-guard] ${label}。${bodyAdvice(ctx.state.guardReport)}`)
+    ctx.state.guardReport = false
+    return
+  }
+  if (ctx.state.guardReport === "standard") return
   if (ctx.state.guardReport === "xingchi") {
     if (/会话历史回退|前缀滑窗篡改|session history turn regression|sliding[- ]window prefix rewrite/i.test(message)) {
       ctx.state.guardReport = false
@@ -1264,23 +1405,27 @@ export function onProvider(body, ctx) {
   const providerId = ctx && ctx.provider && typeof ctx.provider.id === "string"
     ? ctx.provider.id.trim().toLowerCase()
     : ""
+  const log = opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function"
+  const limit = bodyLimitBytes(ctx.options, providerId)
 
   if (isPirten(providerId, opts)) {
     if (!opts.pirtenGuardEnabled) return undefined
+    if (ctx.state && log) ctx.state.guardReport = "pirten"
     if (
       (protocol === "responses" || Array.isArray(body.input)) &&
       hasResponsesCompaction(body.input)
     ) {
-      if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
-        console.log("[magpie-turn-guard] pirten Responses compaction passed through unchanged to preserve vault references")
+      if (log) {
+        const bytes = limit ? jsonBytes(body) : 0
+        if (bytes > limit) warnBodySize(bytes, limit, "pirten")
+        else console.log("[magpie-turn-guard] pirten Responses compaction passed through unchanged to preserve vault references")
       }
       return undefined
     }
-    if (ctx.state && opts.logCompactions) ctx.state.guardReport = "pirten"
     if (opts.logCompactions && (!protocol || protocol === "responses") && Array.isArray(body.input) && body.input.length) {
       logPirtenHandoffReminder(pirtenMetrics(body, body.model || ctx.model))
     }
-    const sanitized = opts.pirtenRedactionEnabled
+    let sanitized = opts.pirtenRedactionEnabled
       ? redactPirtenBody(body, opts.logCompactions)
       : body
     if (
@@ -1288,7 +1433,11 @@ export function onProvider(body, ctx) {
       (protocol === "responses" || (!protocol && Array.isArray(body.input))) &&
       sanitized.max_output_tokens !== 65535
     ) {
-      return { ...sanitized, max_output_tokens: 65535 }
+      sanitized = { ...sanitized, max_output_tokens: 65535 }
+    }
+    if (log && limit) {
+      const bytes = jsonBytes(sanitized)
+      if (bytes > limit) warnBodySize(bytes, limit, "pirten")
     }
     return sanitized !== body ? sanitized : undefined
   }
@@ -1296,8 +1445,15 @@ export function onProvider(body, ctx) {
   // Xingchi checks the history prefix across requests. Even a token-based
   // fold or a cache-key rotation can invalidate a previously accepted session.
   if (isXingchi(ctx.provider, providerId)) {
-    if (!opts.logCompactions || typeof console === "undefined" || typeof console.log !== "function") return undefined
+    if (!log) return undefined
     if (ctx.state) ctx.state.guardReport = "xingchi"
+    if (limit) {
+      const bytes = jsonBytes(body)
+      if (bytes > limit) {
+        warnBodySize(bytes, limit, "xingchi")
+        return undefined
+      }
+    }
     let turns = 0
     if (Array.isArray(body.input)) turns = segmentResponsesInput(body.input).turns.length
     else if (Array.isArray(body.messages)) turns = segmentChatMessages(body.messages).turns.length
@@ -1311,7 +1467,23 @@ export function onProvider(body, ctx) {
   if (policy === "token" && !opts.openMindsEnabled) return undefined
   if (policy === "turn" && !opts.turnGuardEnabled) return undefined
 
-  return applyPolicy(body, ctx, opts, protocol, policy)
+  if (ctx.state && log) ctx.state.guardReport = "standard"
+  const bytes = limit ? jsonBytes(body) : 0
+  opts.bodyLimit = limit
+  opts.bodyBytes = bytes
+  opts.byteFold = bytes > limit
+  let result = applyPolicy(body, ctx, opts, protocol, policy)
+  // A normal turn fold can grow a request made of short messages. Rebuild
+  // from the original so the extra cut never summarizes a summary.
+  if (result && limit && !opts.byteFold && jsonBytes(result) > limit) {
+    opts.byteFold = true
+    result = applyPolicy(body, ctx, opts, protocol, policy)
+  }
+  if (opts.byteFold && !result && log) {
+    if (bytes > limit) warnBodySize(bytes, limit, "standard")
+    else console.log("[magpie-turn-guard] 摘要超过请求体预算，保留原请求。")
+  }
+  return result
 }
 
 function applyPolicy(body, ctx, opts, protocol, policy) {
@@ -1320,12 +1492,5 @@ function applyPolicy(body, ctx, opts, protocol, policy) {
     if (useTokens) opts.mode = "checkpoint"
     return compactResponsesBody(body, opts, ctx, useTokens)
   }
-  if (useTokens) return undefined
-  if (protocol === "anthropic") {
-    return compactAnthropicBody(body, opts, ctx)
-  }
-  if (protocol === "chat" || Array.isArray(body.messages)) {
-    return compactChatBody(body, opts, ctx)
-  }
-  return undefined
+  return compactMessages(body, opts, ctx, protocol === "anthropic", useTokens)
 }

@@ -282,7 +282,7 @@
         <div class="badges">
           <span class="badge">Magpie 原生网关插件</span>
           <span class="badge badge-ok">零侵入 · 不断任务</span>
-          <span class="badge">v1.5.10 · MIT License</span>
+          <span class="badge">v1.5.11 · MIT License</span>
         </div>
         <h1>百轮守护（<code>magpie-turn-guard</code>）使用与分发说明</h1>
         <p class="lead">
@@ -397,7 +397,8 @@ magpie plugin add ./magpie-turn-guard</code></pre>
         <ul>
           <li>打开 Magpie 左侧的<strong>「百轮守护」</strong>。设置自动保存，各策略共用总开关和日志设置。</li>
           <li>在任一策略下点选供应商。在其他策略下点击同一供应商会自动移组，再点已选标签可取消选择。暂停策略会保留选择。</li>
-          <li><strong>按 token 压缩</strong> 适合 OpenMinds 等限制上下文大小的供应商，仅处理 Responses 请求，其他协议原样通过。</li>
+          <li><strong>按 token 压缩</strong> 适合 OpenMinds 等限制上下文大小的供应商，仅估算 Responses 请求。</li>
+          <li><strong>请求体大小保护</strong> 支持 Responses、Chat Completions 和 Anthropic Messages。请选中目标供应商并开启对应策略。在「单独设置供应商预算」中填写最终供应商 ID，例如 <code>relay=768, openminds=2048</code>。</li>
           <li><strong>按轮数压缩</strong> 适合限制单会话模型回复轮数的供应商。可以调整触发轮数、处理模式和保留轮数。</li>
           <li><strong>星驰原样转发</strong> 保留完整历史和缓存键。选中星驰并开启日志后，达到设定轮数（默认 85 轮）时，<code>magpie log</code> 会提示交接。</li>
           <li><strong>会话健康</strong> 每 5 秒读取本机最近一次显式 Pirten 请求快照。网关统计收到的请求和重发，缺少会话标识时显示「—」，宿主重载后清零。监听器从近期 Codex 会话重建助手轮数和用量事件数。面板按模型显示三项指标中最高的提醒级别。输入达到 64% 时提示整理进度，任一指标达到 85% 时提示写交接文件。轮数或调用达到 90%，或输入达到 88% 时加急提醒。GPT 输入的三档提醒分别为 256K、340K、352K，Gemini 为 640K、850K、880K。若交接结果待核对，请先确认已有会话的进度，再使用手动续接按钮。</li>
@@ -476,6 +477,16 @@ magpie plugin add ./magpie-turn-guard</code></pre>
               <td>匹配生效范围后，这些 ID 按 token 压缩。</td>
             </tr>
             <tr>
+              <td><code>maxBodyKiB</code></td>
+              <td><code>1024</code></td>
+              <td>按 JSON 的 UTF-8 字节数检查请求体。默认预算为 1 MiB，可填 0 关闭默认检查。实际限制请以目标网关为准。</td>
+            </tr>
+            <tr>
+              <td><code>providerBodyKiB</code></td>
+              <td><code>{}</code></td>
+              <td>按最终供应商 ID 覆盖默认值，例如 <code>{"relay":768,"wide":0}</code>。0 单独关闭该供应商的大小检查，保留原有轮数或 token 策略。</td>
+            </tr>
+            <tr>
               <td><code>pirtenGuardEnabled</code></td>
               <td><code>true</code></td>
               <td>单独暂停或启用 Pirten 合规保护（兼容读取旧配置中的 <code>callGuardEnabled</code>），保留已选择的供应商。</td>
@@ -551,10 +562,10 @@ magpie plugin add ./magpie-turn-guard</code></pre>
         </p>
         <div class="code-wrap">
           <button class="copy-btn" data-copy="./ctl.sh pack">复制</button>
-          <pre><code># 在插件目录下执行，默认在上级目录生成 magpie-turn-guard-v1.5.10.zip
+          <pre><code># 在插件目录下执行，默认在上级目录生成 magpie-turn-guard-v1.5.11.zip
 ./ctl.sh pack</code></pre>
         </div>
-        <p>解压 <code>magpie-turn-guard-v1.5.10.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./magpie-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
+        <p>解压 <code>magpie-turn-guard-v1.5.11.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./magpie-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
 
         <h3>二、能否上传到 GitHub 仓库？</h3>
         <div class="callout callout-ok">
@@ -609,6 +620,10 @@ git push -u origin main</code></pre>
 
         <h3>Q9：星驰提示“会话历史回退或前缀滑窗篡改”怎么办？</h3>
         <p>星驰会校验已发送的历史前缀。自 v1.5.10 起，插件通过最终供应商 ID（<code>xingchiapi</code>、<code>xingchi</code> 及其数字后缀）、名称“星驰”或 <code>xingchiapi.com</code> 及其子域名识别星驰，并原样转发请求。已报错时请保存进度，检查客户端自动压缩及其他代理的滑窗设置，再用 <code>/new</code> 新开会话，带上目标、已完成项和下一步。</p>
+        <h3>Q10：切换供应商后为什么会提示“body 过大”或 HTTP 413？</h3>
+        <p>客户端可能重新发送完整历史。图片和工具输出即使没有触发轮数或 token 阈值，也可能超过目标网关的字节限制。请在「请求体大小保护」里按目标供应商设置预算，并为网关后续处理留出余量。</p>
+        <p>普通路由会尝试折叠较早的完整轮次并复核大小，可能少于平时设置的保留轮数。插件保留初始任务、系统与开发者指令、当前用户输入、最后一轮和工具配对。星驰和 Pirten（含已配置的别名）保留历史。<code>/compact</code> 原样转发。</p>
+        <p>若找不到安全切分点，插件保留历史，失败后不会自动重发。开启日志后用 <code>magpie log</code> 查看提示。单条输入、附件或工具定义过大时，请分批发送或保存进度后用 <code>/new</code> 交接。若请求在进入插件前已被拒绝，请检查客户端或前置代理的限制。</p>
       </section>
 
       <footer>

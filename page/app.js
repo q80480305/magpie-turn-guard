@@ -14,6 +14,8 @@ const DEFAULTS = {
   handoffKeepTurns: 12,
   openMindsTokenBudget: 260000,
   openMindsFoldStep: 50000,
+  maxBodyKiB: 1024,
+  providerBodyKiB: {},
   pirtenRedactionEnabled: true,
   pirtenOutputLimitEnabled: true,
   providers: [],
@@ -209,6 +211,25 @@ function tokenSetting(id, fallback) {
   return Math.min(Number(input.max), Math.max(Number(input.min), Number(input.value))) * 10000
 }
 
+function validBodyKiB(value) {
+  return Number.isSafeInteger(value) && value >= 0 && value <= 1048576
+}
+
+function bodyBudgets() {
+  const field = document.getElementById("body-kib")
+  const maxBodyKiB = field.value === "" ? DEFAULTS.maxBodyKiB : Number(field.value)
+  if (field.validity?.badInput || !validBodyKiB(maxBodyKiB)) return null
+  const overrides = new Map()
+  for (const entry of parseList(document.getElementById("provider-body-kib").value)) {
+    const match = /^([a-z0-9_.-]+)\s*=\s*(\d+)$/i.exec(entry)
+    if (!match || !validBodyKiB(Number(match[2]))) return null
+    const id = match[1].toLowerCase()
+    if (overrides.has(id)) return null
+    overrides.set(id, Number(match[2]))
+  }
+  return { maxBodyKiB, providerBodyKiB: Object.fromEntries(overrides) }
+}
+
 function pirtenAliases() {
   return parseList(document.getElementById("pirten-aliases").value)
     .map(id => id.toLowerCase()).filter(id => id !== "pirten" && /^[a-z0-9_.-]+$/.test(id))
@@ -337,6 +358,10 @@ function fillForm(raw) {
   document.getElementById("handoff-keep").value = o.handoffKeepTurns
   document.getElementById("token-budget").value = o.openMindsTokenBudget / 10000
   document.getElementById("token-step").value = o.openMindsFoldStep / 10000
+  document.getElementById("body-kib").value = validBodyKiB(o.maxBodyKiB) ? o.maxBodyKiB : DEFAULTS.maxBodyKiB
+  document.getElementById("provider-body-kib").value = Object.entries(o.providerBodyKiB || {})
+    .filter(([key, value]) => /^[a-z0-9_.-]+$/i.test(key.trim()) && validBodyKiB(value))
+    .map(([key, value]) => `${key.trim().toLowerCase()}=${value}`).join(", ")
   const pirtenGuardEnabled = src.pirtenGuardEnabled !== undefined
     ? src.pirtenGuardEnabled !== false
     : src.callGuardEnabled !== false
@@ -402,6 +427,7 @@ function collectForm() {
     tokenProviders: Array.from(tokenProviders),
     openMindsTokenBudget: tokenSetting("token-budget", DEFAULTS.openMindsTokenBudget),
     openMindsFoldStep: tokenSetting("token-step", DEFAULTS.openMindsFoldStep),
+    ...bodyBudgets(),
     pirtenRedactionEnabled: document.getElementById("pirten-redaction-toggle").checked,
     pirtenOutputLimitEnabled: document.getElementById("pirten-output-limit-toggle").checked,
     providers,
@@ -442,6 +468,12 @@ async function flushSave() {
     saveTimer = null
   }
   if (saveInFlight) return
+
+  if (!bodyBudgets()) {
+    setBadgeState("error", "请检查请求体预算")
+    showToast("请填 0 至 1048576 的整数。单独设置请使用 relay=768 格式，每个 ID 填一次。", "error", 0)
+    return
+  }
 
   const next = collectForm()
   const serialized = JSON.stringify(next)
@@ -532,7 +564,7 @@ function scheduleSave({ immediate = false, reason = "", normalize = false } = {}
       }
       setBadgeState("", "更改自动保存")
       const toastEl = document.getElementById("save-toast")
-      if (toastEl && toastEl.className.indexOf("toast-pending") >= 0) {
+      if (toastEl && (toastEl.className.includes("toast-pending") || toastEl.className.includes("toast-error"))) {
         showToast("", "ok", 0)
       }
       return
@@ -787,6 +819,8 @@ async function init() {
   const fields = [
     "token-budget",
     "token-step",
+    "body-kib",
+    "provider-body-kib",
     "max-turns",
     "keep-recent",
     "handoff-keep",
@@ -799,15 +833,17 @@ async function init() {
     field.addEventListener("input", () => {
       if (id === "providers-input" || id === "pirten-aliases") {
         renderProviderChips()
-      } else if (field.type === "number") {
+      } else if (field.type === "number" && id !== "body-kib") {
         syncModeUI()
       }
       scheduleSave()
     })
     field.addEventListener("blur", () => {
+      if (id === "body-kib" && !bodyBudgets()) return
       if (field.type === "number") {
         const next = collectForm()
         field.value = {
+          "body-kib": next.maxBodyKiB,
           "token-budget": next.openMindsTokenBudget / 10000,
           "token-step": next.openMindsFoldStep / 10000,
           "max-turns": next.maxTurns,
