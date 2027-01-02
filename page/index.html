@@ -14,12 +14,12 @@
       <div class="hero-main">
         <div class="title-row">
           <h1>百轮守护</h1>
-          <span class="version-badge">v1.5.9</span>
+          <span class="version-badge">v1.5.10</span>
           <span id="status-pill" class="pill pill-on">已启用</span>
           <span id="autosave-badge" class="autosave-badge" aria-live="polite">更改自动保存</span>
         </div>
         <p class="subtitle">
-          为不同供应商选择按 token 压缩、按轮数压缩，或 Pirten 合规保护；再次点击可取消选择。
+          按供应商选择压缩策略，再次点击可取消选择。星驰原样转发，Pirten 使用合规保护。
         </p>
       </div>
       <label class="switch-wrap">
@@ -136,6 +136,12 @@
 
     </section>
 
+    <section class="card" id="xingchi-policy" hidden>
+      <h2>星驰原样转发 <span class="selection-count" id="xingchi-count"></span></h2>
+      <p class="policy-desc">星驰会校验历史前缀，插件保留完整历史和缓存键。选中星驰并开启日志后，达到上方设置的轮数时，<code>magpie log</code> 会提醒交接。遇到历史回退或滑窗提示时，请保存进度，用 <code>/new</code> 新开会话。</p>
+      <div id="xingchi-provider-chips" class="chips" role="group" aria-label="星驰交接提醒"></div>
+    </section>
+
     <section class="card pirten-policy">
       <div class="card-head">
         <h2>Pirten 合规保护 <span class="selection-count" id="pirten-count"></span></h2>
@@ -194,7 +200,7 @@
         <div class="field">
           <label for="providers-input">生效供应商 ID（逗号分隔，<code>*</code> 选中全部）</label>
           <input type="text" id="providers-input" value="" placeholder="可留空，或点选上方标签；例如 openminds, pirten">
-          <p class="hint">手填 ID 后可在上方切换策略。OpenMinds 默认按 token 压缩，Pirten 固定走合规保护，其他供应商按轮数压缩。</p>
+          <p class="hint">手填 ID 后可在上方查看策略。星驰原样转发，Pirten 走合规保护，OpenMinds 默认按 token 压缩。</p>
         </div>
         <div class="field">
           <label for="hosts-input">域名关键字（选填，逗号分隔）</label>

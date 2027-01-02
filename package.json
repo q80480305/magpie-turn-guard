@@ -1,6 +1,6 @@
 {
   "name": "magpie-turn-guard",
-  "version": "1.5.9",
+  "version": "1.5.10",
   "main": "./server.js",
   "description": "Magpie gateway middleware with per-provider turn-count folding, token-budget folding, and Pirten compliant protection.",
   "type": "module",
@@ -36,8 +36,8 @@
   "magpie": {
     "name": "百轮守护 (Turn Guard)",
     "summary": {
-      "en": "Per-provider turn-count folding, token-budget folding, and Pirten compliant protection.",
-      "zh": "按供应商独立配置按轮数压缩、按 token 压缩，以及 Pirten 合规保护与官方交接辅助。"
+      "en": "Per-provider turn and token limits, full history forwarding for Xingchi, and Pirten handoff support.",
+      "zh": "按供应商配置轮数或 token 压缩，支持星驰原样转发、Pirten 合规保护与交接提醒。"
     },
     "hooks": "./health.hooks.js",
     "middleware": "./turn-guard.middleware.js",

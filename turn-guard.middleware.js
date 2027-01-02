@@ -172,6 +172,14 @@ function resolveOptions(raw) {
   }
 }
 
+// Magpie routes groups before onProvider and numbers duplicate providers (e.g. -2).
+function isXingchi(provider, id) {
+  if (/^xingchi(?:api)?(?:-\d+)?$/.test(id) || provider.name === "星驰") return true
+  const endpoints = [id, provider.origin, provider.host, provider.hostname, provider.baseUrl, provider.baseURL,
+    provider.url, provider.responses, provider.chat, provider.anthropic]
+  return endpoints.some(value => /^(?:[a-z0-9-]+\.)*xingchiapi\.com\.?(?::\d+)?$/.test(normalizeHostPattern(value)))
+}
+
 function resolvePolicy(ctx, opts) {
   const providerId = ctx && ctx.provider && typeof ctx.provider.id === "string"
     ? ctx.provider.id.trim().toLowerCase()
@@ -1212,8 +1220,16 @@ export function onRequest(body, ctx) {
 export const events = ["error", "response.failed", "response.incomplete"]
 
 function reportFailure(error, ctx) {
-  if (!ctx?.state?.guardReport || !error || typeof error !== "object") return
-  const message = [error.code, error.type, error.message].filter(v => typeof v === "string").join(" ")
+  if (!ctx?.state?.guardReport || !error) return
+  const message = typeof error === "string" ? error
+    : [error.code, error.type, error.message].filter(v => typeof v === "string").join(" ")
+  if (ctx.state.guardReport === "xingchi") {
+    if (/会话历史回退|前缀滑窗篡改|session history turn regression|sliding[- ]window prefix rewrite/i.test(message)) {
+      ctx.state.guardReport = false
+      console.log("[magpie-turn-guard] 星驰拒绝了会话历史变更。请保存进度，关闭其他历史压缩或滑窗功能，用 /new 新开会话继续。")
+    }
+    return
+  }
   let advice = "请核对会话和工具执行结果后再继续"
   if (ctx?.status === 429 || /rate_limit|too_many_requests|429|免费额度已用完|concurrency\s+limit/i.test(message)) advice = "触发 429 限流或额度限制，自动续跑将按退避策略重试"
   else if (/累计调用|会话已达.{0,8}轮|会话助手轮数已达到?上限|assistant_turns_limit|上下文.{0,18}上限|context_length_exceeded/i.test(message)) advice = "会话达到限制，请核对进度并通过 HANDOFF.md 交接"
@@ -1233,7 +1249,7 @@ export function onEvent(event, ctx) {
 
 export function onResponse(body, ctx) {
   if (ctx?.status >= 400 || body?.status === "failed" || body?.status === "incomplete") {
-    reportFailure(body?.error || body?.incomplete_details || {}, ctx)
+    reportFailure(body?.error || body?.incomplete_details || body || {}, ctx)
   }
 }
 
@@ -1260,7 +1276,7 @@ export function onProvider(body, ctx) {
       }
       return undefined
     }
-    if (ctx.state) ctx.state.guardReport = opts.logCompactions
+    if (ctx.state && opts.logCompactions) ctx.state.guardReport = "pirten"
     if (opts.logCompactions && (!protocol || protocol === "responses") && Array.isArray(body.input) && body.input.length) {
       logPirtenHandoffReminder(pirtenMetrics(body, body.model || ctx.model))
     }
@@ -1275,6 +1291,20 @@ export function onProvider(body, ctx) {
       return { ...sanitized, max_output_tokens: 65535 }
     }
     return sanitized !== body ? sanitized : undefined
+  }
+
+  // Xingchi checks the history prefix across requests. Even a token-based
+  // fold or a cache-key rotation can invalidate a previously accepted session.
+  if (isXingchi(ctx.provider, providerId)) {
+    if (!opts.logCompactions || typeof console === "undefined" || typeof console.log !== "function") return undefined
+    if (ctx.state) ctx.state.guardReport = "xingchi"
+    let turns = 0
+    if (Array.isArray(body.input)) turns = segmentResponsesInput(body.input).turns.length
+    else if (Array.isArray(body.messages)) turns = segmentChatMessages(body.messages).turns.length
+    if (turns >= opts.maxTurns) {
+      console.log("[magpie-turn-guard] 星驰会话已达 " + turns + " 轮，请保存进度，满轮后使用 /new 新开会话。")
+    }
+    return undefined
   }
 
   const policy = resolvePolicy(ctx, opts)

@@ -214,8 +214,14 @@ function pirtenAliases() {
     .map(id => id.toLowerCase()).filter(id => id !== "pirten" && /^[a-z0-9_.-]+$/.test(id))
 }
 
-function getPolicyForKey(key, aliases) {
+function getProviderPolicy(provider, aliases) {
+  const key = provider.id.toLowerCase()
   if (key === "pirten" || aliases.includes(key)) return "pirten"
+  // Match the gateway's isXingchi check even when an old token selection exists.
+  if (/^xingchi(?:api)?(?:-\d+)?$/.test(key) || provider.name === "星驰") return "xingchi"
+  const endpoints = [key, provider.origin, provider.host, provider.hostname, provider.baseUrl, provider.baseURL,
+    provider.url, provider.responses, provider.chat, provider.anthropic]
+  if (endpoints.some(value => /^(?:[a-z0-9-]+\.)*xingchiapi\.com\.?(?::\d+)?$/.test(normalizeHostPattern(value)))) return "xingchi"
   if (tokenProviders.has(key)) return "token"
   return "turn"
 }
@@ -243,6 +249,7 @@ function selectProvider(provider, targetPolicy, selected, choices) {
   const policyLabel = {
     token: "按 token 压缩",
     turn: "按轮数压缩",
+    xingchi: "星驰交接提醒",
     pirten: "Pirten 合规保护",
   }[targetPolicy]
   const reason = selected
@@ -267,11 +274,15 @@ function renderProviderChips() {
     if (id !== "*" && !byId.has(id.toLowerCase())) byId.set(id.toLowerCase(), { id })
   }
   const allChoices = Array.from(byId.values())
-  const nonPirtenChoices = allChoices.filter(provider => getPolicyForKey(provider.id.toLowerCase(), aliases) !== "pirten")
+  for (const provider of allChoices) provider.policy = getProviderPolicy(provider, aliases)
+  const foldingChoices = allChoices.filter(provider => provider.policy === "token" || provider.policy === "turn")
+  const xingchiChoices = allChoices.filter(provider => provider.policy === "xingchi")
+  document.getElementById("xingchi-policy").hidden = xingchiChoices.length === 0
   const pirtenChoices = ["pirten", ...aliases].map(id => byId.get(id))
   const groups = [
-    { policy: "token", boxId: "token-provider-chips", countId: "token-count", list: nonPirtenChoices },
-    { policy: "turn", boxId: "provider-chips", countId: "turn-count", list: nonPirtenChoices },
+    { policy: "token", boxId: "token-provider-chips", countId: "token-count", list: foldingChoices },
+    { policy: "turn", boxId: "provider-chips", countId: "turn-count", list: foldingChoices },
+    { policy: "xingchi", boxId: "xingchi-provider-chips", countId: "xingchi-count", list: xingchiChoices },
     { policy: "pirten", boxId: "pirten-provider-chips", countId: "pirten-count", list: pirtenChoices },
   ]
   for (const group of groups) {
@@ -281,7 +292,7 @@ function renderProviderChips() {
     for (const provider of group.list) {
       const key = provider.id.toLowerCase()
       const assigned = active.has("*") || active.has(key)
-      const selected = assigned && getPolicyForKey(key, aliases) === group.policy
+      const selected = assigned && provider.policy === group.policy
       if (selected) count++
       const button = document.createElement("button")
       button.type = "button"

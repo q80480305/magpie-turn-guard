@@ -170,7 +170,7 @@ async function exerciseWatcher(t, interrupt) {
 }
 
 
-test('settings round-trip explicit aliases and group them with Pirten only', () => {
+test('settings keep Pirten aliases and Xingchi out of both folding groups', () => {
   const html = readFileSync(new URL('./page/index.html', import.meta.url), 'utf8')
   const fields = {}
   for (const [, id] of html.matchAll(/id="([\w-]+)"/g)) {
@@ -193,6 +193,16 @@ test('settings round-trip explicit aliases and group them with Pirten only', () 
   ui.fillForm({ providers: ['mirror'] })
   assert.equal(fields['pirten-aliases'].value, '')
   assert.equal(fields['provider-chips'].children.length, 1)
+  assert.equal(fields['xingchi-policy'].hidden, true)
+  ui.fillForm({ providers: ['XingchiAPI', 'mirror'], tokenProviders: ['xingchiapi'] })
+  assert.equal(fields['xingchi-policy'].hidden, false)
+  assert.equal(fields['xingchi-count'].textContent, '已选 1 家')
+  assert.equal(fields['xingchi-provider-chips'].children[0].textContent, 'XingchiAPI')
+  for (const id of ['provider-chips', 'token-provider-chips']) {
+    assert.deepEqual(fields[id].children.map(button => button.textContent), ['mirror'])
+  }
+  assert.deepEqual(Array.from(ui.collectForm().providers), ['XingchiAPI', 'mirror'])
+  assert.equal(fields['pirten-count'].textContent, '已选 0 家')
 })
 
 

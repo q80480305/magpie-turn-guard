@@ -118,7 +118,82 @@ test("Pirten compaction requests bypass non-call strategies too", () => {
   assert.deepEqual(body, original)
 })
 
-test("Non-Pirten providers keep turn-guard and token-guard folding unaffected", () => {
+test("Xingchi preserves the sent prefix across both fold modes and the token budget (#18)", () => {
+  const provider = { id: "XingchiAPI" }
+  const metadata = { prompt_cache_key: "thread", client_metadata: { session_id: "thread" }, max_output_tokens: 4096 }
+  for (const mode of ["checkpoint", "handoff"]) {
+    for (const protocol of ["responses", "chat", "anthropic"]) {
+      const context = { provider, protocol, options: { providers: ["xingchiapi"], mode, logCompactions: false } }
+      const field = protocol === "responses" ? "input" : "messages"
+      for (const count of [85, 86, 100]) {
+        const body = { ...metadata, [field]: history(count) }
+        const original = structuredClone(body)
+        assert.equal(onProvider(body, context), undefined, mode + " " + protocol + " " + count)
+        assert.deepEqual(body, original)
+      }
+    }
+  }
+  const input = [{ role: "assistant", content: "x".repeat(320000) }, ...history(3)]
+  const options = { providers: ["*"], tokenProviders: ["xingchiapi"], openMindsTokenBudget: 100000, logCompactions: false }
+  assert.equal(onProvider({ ...metadata, input }, { provider, options }), undefined)
+})
+
+test("Xingchi detection uses the routed provider and domain boundaries", () => {
+  const body = { model: "group/demo", input: history(25) }
+  const options = { providers: ["*"], maxTurns: 20, logCompactions: false }
+  for (const provider of [
+    { id: "xingchiapi-2" },
+    { id: "xingchi" },
+    { id: "relay", origin: "https://API.XingchiApi.com:443/v1" },
+    { id: "relay", responses: "https://api.xingchiapi.com/v1" },
+    { id: "other", origin: "https://xingchiapi.com" },
+    { id: "other", name: "星驰" },
+    { id: "api.xingchiapi.com" },
+  ]) {
+    assert.equal(onProvider(body, { provider, options }), undefined)
+  }
+  const byHost = { ...options, providers: [], hostPatterns: ["xingchiapi.com"] }
+  assert.equal(onProvider(body, { provider: { origin: "https://api.xingchiapi.com" }, options: byHost }), undefined)
+  for (const origin of ["https://myxingchiapi.com", "https://xingchiapi.com.example.org", "https://example.org/xingchiapi.com"]) {
+    const folded = onProvider(body, { provider: { id: "xingchiapi-test", origin }, options })
+    assert.ok(folded.input.length < body.input.length)
+  }
+})
+
+test("Xingchi gives read-only handoff advice and reports a prefix rejection once", t => {
+  const logs = []
+  t.mock.method(console, "log", message => logs.push(message))
+  const context = { provider: { id: "xingchiapi" }, options: { providers: ["xingchiapi"] }, state: {} }
+  onProvider({ input: history(84) }, context)
+  assert.equal(logs.length, 0)
+  onProvider({ input: history(85) }, context)
+  assert.match(logs.pop(), /星驰.*85.*\/new/)
+  for (const message of ["检测到会话历史回退或前缀滑窗篡改", "session history turn regression or sliding-window prefix rewrite detected"]) {
+    const error = { message: message + " private" }
+    onProvider({ input: history(2) }, context)
+    onEvent({ type: "response.output_text.delta", delta: message }, context)
+    assert.equal(logs.length, 0)
+    assert.equal(onEvent({ type: "response.failed", response: { error } }, context), undefined)
+    assert.equal(logs.length, 1)
+    assert.equal(onResponse({ error }, { ...context, status: 400 }), undefined)
+    assert.equal(logs.length, 1)
+    assert.doesNotMatch(logs[0], /private|Pirten/)
+    assert.match(logs.pop(), /星驰.*历史.*\/new/)
+  }
+  onProvider({ input: history(2) }, context)
+  onResponse({ error: { message: "前缀滑窗篡改" } }, { ...context, status: 400 })
+  assert.match(logs.pop(), /\/new/)
+  onProvider({ input: history(2) }, context)
+  onResponse({ error: { message: "invalid_request_error" } }, { ...context, status: 400 })
+  assert.equal(logs.length, 0)
+  for (const change of [{ logCompactions: false }, { providers: [] }, { enabled: false }]) {
+    onProvider({ input: history(86) }, { ...context, options: { ...context.options, ...change } })
+    onEvent({ type: "error", message: "会话历史回退" }, context)
+    assert.equal(logs.length, 0)
+  }
+})
+
+test("Other providers keep turn-guard and token-guard folding unaffected", () => {
   const turnCapCtx = {
     provider: { id: "turn-cap", origin: "https://api.example.com" },
     protocol: "responses",

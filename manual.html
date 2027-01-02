@@ -282,7 +282,7 @@
         <div class="badges">
           <span class="badge">Magpie 原生网关插件</span>
           <span class="badge badge-ok">零侵入 · 不断任务</span>
-          <span class="badge">v1.5.9 · MIT License</span>
+          <span class="badge">v1.5.10 · MIT License</span>
         </div>
         <h1>百轮守护（<code>magpie-turn-guard</code>）使用与分发说明</h1>
         <p class="lead">
@@ -395,10 +395,11 @@ magpie plugin add ./magpie-turn-guard</code></pre>
 
         <h3>图形界面管理（推荐日常使用）</h3>
         <ul>
-          <li>打开 Magpie 左侧的<strong>「百轮守护」</strong>。设置自动保存，三套策略共用总开关和日志设置。</li>
+          <li>打开 Magpie 左侧的<strong>「百轮守护」</strong>。设置自动保存，各策略共用总开关和日志设置。</li>
           <li>在任一策略下点选供应商。在其他策略下点击同一供应商会自动移组，再点已选标签可取消选择。暂停策略会保留选择。</li>
           <li><strong>按 token 压缩</strong> 适合 OpenMinds 等限制上下文大小的供应商，仅处理 Responses 请求，其他协议原样通过。</li>
           <li><strong>按轮数压缩</strong> 适合限制单会话模型回复轮数的供应商。可以调整触发轮数、处理模式和保留轮数。</li>
+          <li><strong>星驰原样转发</strong> 保留完整历史和缓存键。选中星驰并开启日志后，达到设定轮数（默认 85 轮）时，<code>magpie log</code> 会提示交接。</li>
           <li><strong>会话健康</strong> 每 5 秒读取本机最近一次显式 Pirten 请求快照。网关统计收到的请求和重发，缺少会话标识时显示「—」，宿主重载后清零。监听器从近期 Codex 会话重建助手轮数和用量事件数。面板按模型显示三项指标中最高的提醒级别。输入达到 64% 时提示整理进度，任一指标达到 85% 时提示写交接文件。轮数或调用达到 90%，或输入达到 88% 时加急提醒。GPT 输入的三档提醒分别为 256K、340K、352K，Gemini 为 640K、850K、880K。若交接结果待核对，请先确认已有会话的进度，再使用手动续接按钮。</li>
           <li><strong>Pirten 合规保护</strong>：支持 <code>pirten</code> 和显式配置的别名。自 <code>v1.3.12</code> 起已彻底移除旧版按调用轮换、历史折叠、提醒注入与 <code>sync-headers</code>；对 <code>pirten</code> 仅保留 <code>compaction</code> 原样透传、敏感凭据与误复制 <code>pirten_ref:</code> 脱敏（保留 Magpie 原生占位符与长整型数字）、可选的 65,535 最大输出设置，以及只读日志预警。已有全局规则时可运行 <code>./ctl.sh pirten-handoff</code> 更新托管规则，再用 <code>./ctl.sh pirten-handoff --check</code> 核对。新会话加载新规则。手写规则请自行核对交接阈值。</li>
           <li><strong>原生插件开关：</strong>打开 Magpie <strong>设置 › 插件 › 已安装</strong>，找到 <code>magpie-turn-guard</code>（旧版安装显示为原路径/仓库名），可直接拨动开关随时启用/停用，或点击移除按钮卸载。</li>
@@ -550,10 +551,10 @@ magpie plugin add ./magpie-turn-guard</code></pre>
         </p>
         <div class="code-wrap">
           <button class="copy-btn" data-copy="./ctl.sh pack">复制</button>
-          <pre><code># 在插件目录下执行，默认在上级目录生成 magpie-turn-guard-v1.5.9.zip
+          <pre><code># 在插件目录下执行，默认在上级目录生成 magpie-turn-guard-v1.5.10.zip
 ./ctl.sh pack</code></pre>
         </div>
-        <p>解压 <code>magpie-turn-guard-v1.5.9.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./magpie-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
+        <p>解压 <code>magpie-turn-guard-v1.5.10.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./magpie-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
 
         <h3>二、能否上传到 GitHub 仓库？</h3>
         <div class="callout callout-ok">
@@ -605,6 +606,9 @@ git push -u origin main</code></pre>
         <p>按管理员最新回复，免费站无需绑卡且不按固定金额扣额度；额度提示或 <code>429</code> 通常是短期并发/限流或当日额度限制。自 <code>v1.5.3</code> 起，自动续跑遇到 HTTP 429 时会按递增退避（15 秒至 15 分钟，最长 26 小时窗口）并优先用 <code>codex exec resume</code> 复用原续接会话重试，桌面全自动模式会延后至实际进展后再打开窗口，避免被桌面端提前加锁；若原续接会话已被桌面端占用且确认无人工改动，会自动切换到新的无锁会话继续重试。检测到已有新会话、人工接手或认证/非瞬态错误时立即停止。若持续每次立即 429，请查看 <code>/usage</code> 并贴报错截图供 Pirten 排查。</p>
         <h3>Q8：Pirten 提示 max_output_tokens 怎么办？</h3>
         <p>在「Pirten 合规保护」中检查 Responses 最大输出开关。默认开启，普通 Responses 请求会覆盖客户端上限为 65,535 tokens，关闭则保留客户端原值。含 compaction 标记的请求与 <code>/compact</code> 仍原样透传。实际输出受上游限制，长任务可分段继续。</p>
+
+        <h3>Q9：星驰提示“会话历史回退或前缀滑窗篡改”怎么办？</h3>
+        <p>星驰会校验已发送的历史前缀。自 v1.5.10 起，插件通过最终供应商 ID（<code>xingchiapi</code>、<code>xingchi</code> 及其数字后缀）、名称“星驰”或 <code>xingchiapi.com</code> 及其子域名识别星驰，并原样转发请求。已报错时请保存进度，检查客户端自动压缩及其他代理的滑窗设置，再用 <code>/new</code> 新开会话，带上目标、已完成项和下一步。</p>
       </section>
 
       <footer>
