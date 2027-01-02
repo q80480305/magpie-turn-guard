@@ -4,6 +4,7 @@ import os
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -33,6 +34,9 @@ class Responses(BaseHTTPRequestHandler):
         self.rfile.read(int(self.headers['Content-Length']))
         thread_id = self.headers.get('thread-id')
         self.server.pairs.append((thread_id, self.headers.get('session-id')))
+        if thread_id == self.server.hold:
+            self.server.ready.set()
+            self.server.release.wait(60)
         text = 'ok'
         target = self.server.handoffs.get(thread_id)
         if target:
@@ -129,13 +133,40 @@ trust_level = "trusted"
             assert len(matching) == 1
             received.update(matching)
         assert received == {doc.name for doc in server.handoffs.values()}
-    print('Independent threads, same-thread follow-up and two parallel, scoped handoffs passed.')
+        # Keep a real caller active while exercising the CLI's UTF-8 batch and follow-up commands.
+        def register(tid):
+            server.hold = tid
+
+        def cli(text, *args):
+            script = Path(__file__).resolve().parents[1] / 'pirten-auto.py'
+            res = subprocess.run([sys.executable, '-I', '-B', str(script), *args], cwd=project,
+                                 env=dict(env, CODEX_THREAD_ID=server.hold), input=text.encode(),
+                                 capture_output=True, timeout=25, check=True)
+            return json.loads(res.stdout)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            owner = pool.submit(guard['start_turn'], binary, source, 'Coordinate checks', lambda: True,
+                                on_thread=register)
+            try:
+                assert server.ready.wait(12)
+                replies = cli('\ufeff["检查字段", "检查序列化"]', '--new-threads')
+                ids = [r['threadId'] for r in replies]
+                assert len(set(ids + [server.hold])) == 3 and all(r['result'] == 'ok' for r in replies)
+                assert cli('核对字段', '--message', ids[0]) == {'threadId': ids[0], 'result': 'ok'}
+                assert server.pairs[-1] == (ids[0], ids[0])
+            finally:
+                server.release.set()
+            assert owner.result() == (server.hold, 'ok')
+    print('Independent threads, two scoped handoffs, CLI parallel dispatch and follow-up passed.')
 
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Responses) as server:
         server.pairs = []
         server.handoffs = {}
+        server.hold = None
+        server.ready = threading.Event()
+        server.release = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             smoke(Path(tmp).resolve(), server)

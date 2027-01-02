@@ -124,6 +124,19 @@ Magpie 完成路由后，插件在 `onProvider` 阶段按最终供应商 ID 或�
 - 在活动的 Codex CLI 对话内，可按用户授权将任务从标准输入传给 `python /path/to/pirten-auto.py --new-thread`。工作目录保持为当前项目根目录。输出 JSON 含 `threadId` 和 `result`。追问时改用 `--message <threadId>`，通过 `thread/resume` 回到原对话。只接受当前对话创建且已完成回复的同项目任务。普通终端没有活动的 `CODEX_THREAD_ID` 时会停下。
 - 每个对话写自己的 `HANDOFF.<对话 UUID>.md`。正常收尾时回复「请新开一个会话，阅读 HANDOFF.<对话 UUID>.md 继续执行。」用实际 UUID 替换尖括号及其内容。新对话读取指定文件，下一次保存时使用自己的 ID。单任务仍兼容 `HANDOFF.md`。
 
+选择 Pirten 即按开关监听交接。需要并行时可说「请用最多 5 条独立对话并行完成，主对话负责集成验证」。主对话按文件和验收范围分工，预算包含主对话与已经在运行的任务。插件不会自行从聊天记录中挑任务派发。
+
+在活动的 Codex CLI 对话里，主对话可向 `--new-threads` 提交 2 至 9 条不同的任务。以下为 Windows PowerShell 5.1 的示例，输出编码只影响当前进程。
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$guard = Join-Path $HOME '.config/magpie/plugins/node_modules/magpie-turn-guard/pirten-auto.py'
+$tasks = @('只修改解析器与解析测试并跑回归', '只修改渲染器与渲染测试并做验证')
+ConvertTo-Json -InputObject $tasks -Compress | python -X utf8 -B $guard --new-threads
+```
+
+命令等所有对话返回后，按输入顺序输出 JSON。每项包含 `threadId`、`status`，成功项另含 `result`。任一项未确认会返回非零退出码，保留已获得的 ID 和其他任务的结果。先核对未确认项的 Codex 历史，勿重发整批。仅在本机权限允许启动 Codex App Server 和保存对话时使用。并发数按单批计算，实际分工须遵循用户预算和供应商限制。
+
 **会话健康**　页面每 5 秒刷新最近一条已选中且带显式 Pirten 或别名前缀的 Responses 数组请求。网关和监听器把连续的模型输出归为一轮，同一轮里的并行工具调用按调用 ID 分别跟踪返回状态。网关按会话累计收到的请求，包含重发和预检前的请求。缺少会话标识时，请求数显示「—」。网关保留最近 256 个会话的计数，宿主重载后重置。
 
 启用监听后，插件从最近一小时内更新的 Codex 会话重建助手轮数和用量事件数，后续增量读取。即使用量事件缺失，助手轮数也可单独触发提醒。面板分别显示网关和 Codex 的本地估算，取较高的预警级别。实际计数以 Pirten 为准。

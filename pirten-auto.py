@@ -2186,7 +2186,26 @@ def start_turn(binary, session, prompt, validate, show=False, resume=None, on_th
                 stop_process(process)
 
 
-def converse(binary, home, project, prompt, resume=None, show=False):
+def resume_settings_only(session):
+    """thread/resume itself can append settings between the two preflight checks."""
+    fp = file_fingerprint(session.path)
+    if not fp or fp[0] != session.identity or not 0 < fp[1] - session.offset <= 65536:
+        return False
+    try:
+        with session.path.open('rb') as stream:
+            stream.seek(session.offset)
+            line = stream.read(65537)
+        if not line.endswith(b'\n') or len(line) != fp[1] - session.offset:
+            return False
+        record = json.loads(line)
+        data = record['payload']
+        return (record['type'] == 'event_msg' and data['type'] == 'thread_settings_applied'
+                and data['thread_id'] == session.session_id and file_fingerprint(session.path) == fp)
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def converse(binary, home, project, prompt, resume=None, show=False, on_thread=None):
     """An explicit CLI request from a trusted Codex conversation, never a watched inbox."""
     caller = os.environ.get('CODEX_THREAD_ID')
     if (not valid_thread_id(caller) or (resume is not None and not valid_thread_id(resume))
@@ -2212,16 +2231,53 @@ def converse(binary, home, project, prompt, resume=None, show=False):
                 or target.model != source.model or target.transport != source.transport):
             raise ThreadError('目标对话未就绪或路由不同')
 
+    checked = False
+
     def validate():
+        nonlocal checked
+        if not unchanged(source):
+            # The parent may have received a cancellation while peers were starting.
+            _, latest, _ = inspect_child_thread(sessions, project, caller)
+            if (not latest or not latest.complete or not latest.active or latest.stopped or latest.mixed
+                    or latest.turn != source.turn or latest.tree_id != caller or latest.session_id != caller
+                    or latest.model != source.model or latest.transport != source.transport):
+                return False
+        if target and not unchanged(target) and not (checked and resume_settings_only(target)):
+            return False
+        checked = True
         return (project in trusted_projects(home) and (project / '.git').exists() and not (links / caller).exists()
-                and (source.transport != 'openai' or desktop_gateway(home))
-                and (not target or unchanged(target)))
+                and (source.transport != 'openai' or desktop_gateway(home)))
 
     def remember(tid):
+        if on_thread:
+            on_thread(tid)
         if not resume:
             write_json_atomic(links / tid, caller)
 
     return start_turn(binary, source, prompt, validate, show=show, resume=resume, on_thread=remember)
+
+
+DIALOG_ERRORS = (ThreadError, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
+
+
+def parallel_conversations(binary, home, project, prompts, show=False):
+    """Only run the explicitly supplied, distinct tasks. Never retry a partial batch."""
+    if (not isinstance(prompts, list) or not 2 <= len(prompts) <= 9
+            or any(not isinstance(p, str) or not p.strip() or PRIVATE.search(p) for p in prompts)
+            or len({' '.join(p.split()).casefold() for p in prompts}) != len(prompts)):
+        raise ThreadError('请提供 2 至 9 条互不重复、无敏感信息的独立任务')
+
+    def run(prompt):
+        entry = {'threadId': None, 'status': 'unconfirmed'}
+        try:
+            tid, answer = converse(binary, home, project, prompt.strip(), show=show,
+                                   on_thread=lambda value: entry.update(threadId=value))
+        except DIALOG_ERRORS:
+            return entry
+        return dict(threadId=tid, status='completed', result=answer)
+
+    with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+        return list(pool.map(run, prompts))
 
 
 def read_checked(path):
@@ -2590,6 +2646,7 @@ if __name__ == "__main__":
     parser.add_argument("--legacy-cli", action="store_true", help="使用旧版后台 CLI 与 429 退避重试")
     dialog = parser.add_mutually_exclusive_group()
     dialog.add_argument('--new-thread', action='store_true', help='按用户授权，从标准输入创建同项目独立任务')
+    dialog.add_argument('--new-threads', action='store_true', help='从标准输入读取已授权的 JSON 字符串数组，并行启动 2 至 9 个独立任务')
     dialog.add_argument('--message', metavar='ID', help='从标准输入追问本对话已创建的独立任务')
     parser.add_argument("--discover", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--watch-since-ms", type=int, help=argparse.SUPPRESS)
@@ -2611,12 +2668,17 @@ if __name__ == "__main__":
         sys.exit(1)
     if not binary and not args.desktop:
         parser.error("请先安装 Codex CLI 并加入 PATH")
-    if args.new_thread or args.message is not None:
+    if args.new_thread or args.new_threads or args.message is not None:
         if args.managed or args.legacy_cli or args.desktop or args.prompt_project:
             parser.error('对话命令不能与监听或草稿选项合用')
         try:
-            tid, result = converse(binary, home, project, sys.stdin.read().strip(), args.message, args.show_thread)
-        except (ThreadError, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            text = sys.stdin.read().lstrip('\ufeff').strip()
+            if args.new_threads:
+                results = parallel_conversations(binary, home, project, json.loads(text), args.show_thread)
+                print(json.dumps(results, ensure_ascii=False))
+                sys.exit(0 if all(r['status'] == 'completed' for r in results) else 1)
+            tid, result = converse(binary, home, project, text, args.message, args.show_thread)
+        except DIALOG_ERRORS:
             sys.exit('对话未确认完成，请核对项目、授权及 Codex 历史，勿重复派发。')
         print(json.dumps({'threadId': tid, 'result': result}, ensure_ascii=False))
         sys.exit(0)

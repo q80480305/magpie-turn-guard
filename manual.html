@@ -361,6 +361,7 @@
           <p>需要 Codex CLI 和支持 TOML 的 Python 3.9+。Windows 无需 WSL 或 Bash。监听器更新项目 AGENTS.md 托管规则，新开对话后生效。桌面使用本机 Magpie 网关并选择明确的 <code>pirten/模型名</code>。</p>
           <p>macOS 和 Windows 勾选桌面新对话及全自动后，插件用 Codex App Server 的 <code>thread/start</code> 和 <code>turn/start</code> 创建独立对话并请求打开。只勾选桌面会预填草稿。未启用桌面时默认在后台开独立对话。</p>
           <p>原生子代理可能共用单场上限。用户明确要求分开工作时，每条独立对话只负责一个不重叠的任务，用 <code>HANDOFF.&lt;对话 UUID&gt;.md</code> 保存进度。单任务也可用 <code>HANDOFF.md</code>。插件核对服务端到限或明确的交接确认、项目、会话和工具结果。账户额度、并发与计量由 Pirten 决定。</p>
+          <p>需要并行时告诉主对话总预算和工作范围。桌面端可通过 <code>create_thread</code> 创建对话。活动的 Codex CLI 对话可以通过 <code>pirten-auto.py --new-threads</code> 一次提交 2 到 9 个互不重叠的任务，使用 UTF-8 JSON 字符串数组作为标准输入。保留主对话负责集成。未确认完成时先核对历史，避免重复派发。</p>
         </div>
       </section>
 

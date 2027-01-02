@@ -3,6 +3,7 @@ import json
 import os
 import runpy
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
@@ -274,6 +275,67 @@ class DesktopAgentTests(unittest.TestCase):
         with self.assertRaises(guard['ThreadError']):
             self.rpc(validate=Mock(side_effect=[True, False]))
         self.assertEqual(self.sent.call_count, 3)
+
+    def test_batch_validates_all_tasks_before_launching_any(self):
+        invoke = guard['parallel_conversations']
+        with patch.dict(invoke.__globals__, converse=self.launch):
+            for bad in ('task', ['one'], ['one', '  '], ['one', 2], ['ok', '包含密钥'],
+                        ['Alpha  One', ' alpha one '], [str(i) for i in range(10)]):
+                with self.subTest(bad=bad), self.assertRaises(guard['ThreadError']):
+                    invoke('codex', self.home, self.project, bad)
+            self.launch.assert_not_called()
+
+    def test_batch_keeps_order_and_checks_all_nine_distinct_sessions_even_if_one_fails(self):
+        self.write(end=None).rename(self.sessions / ('rollout-test-' + self.tid + '.jsonl'))
+        jobs = {str(i): str(uuid4()) for i in range(9)}
+        barrier = threading.Barrier(len(jobs), timeout=8)
+        seen = []
+
+        def start(binary, source, task, validate, **kwargs):
+            self.assertTrue(validate())
+            kwargs['on_thread'](jobs[task])
+            seen.append(task)
+            barrier.wait()
+            if task == '3':
+                raise guard['ThreadError']('approval')
+            return jobs[task], 'ok ' + task
+
+        invoke = guard['parallel_conversations']
+        with patch.dict(os.environ, CODEX_THREAD_ID=self.tid), patch.dict(invoke.__globals__, start_turn=start):
+            replies = invoke('codex', self.home, self.project, list(jobs))
+        self.assertCountEqual(seen, list(jobs))
+        self.assertEqual([r['threadId'] for r in replies], list(jobs.values()))
+        for i, item in enumerate(replies):
+            self.assertEqual(item['status'], 'unconfirmed' if i == 3 else 'completed')
+            self.assertEqual(item.get('result'), None if i == 3 else 'ok ' + str(i))
+
+    def test_cancel_during_dispatch_prevents_first_or_later_turn(self):
+        path = self.write(end=None).rename(self.sessions / ('rollout-test-' + self.tid + '.jsonl'))
+        def start(binary, source, task, validate, **kwargs):
+            self.assertTrue(validate())
+            with path.open('a', encoding='utf-8') as doc:
+                doc.write(self.record('event_msg', -1, type='turn_aborted'))
+            self.assertFalse(validate())
+            raise guard['ThreadError']('already stopped')
+        invoke = guard['converse']
+        with patch.dict(os.environ, CODEX_THREAD_ID=self.tid), patch.dict(invoke.__globals__, start_turn=start):
+            with self.assertRaisesRegex(guard['ThreadError'], 'already stopped'):
+                invoke('codex', self.home, self.project, 'test')
+
+    def test_follow_up_allows_only_codex_settings_for_the_same_thread(self):
+        settings = self.record('event_msg', 0, type='thread_settings_applied', thread_id=self.tid)
+        for suffix, valid in [(settings, True), (settings[:-1], False), (settings + settings, False),
+                              (settings.replace(self.tid, str(uuid4())), False),
+                              (settings + self.record('event_msg', 0, type='turn_aborted'), False),
+                              (self.record('response_item', 0, type='message', role='user'), False),
+                              (self.record('response_item', 0, type='function_call'), False)]:
+            with self.subTest(suffix=suffix):
+                path = self.write(end='ok')
+                target = guard['Session'](path, self.project, True)
+                target.read()
+                with path.open('ab') as stream:
+                    stream.write(suffix.encode())
+                self.assertEqual(guard['resume_settings_only'](target), valid)
 
     def test_cli_link_does_not_authorize_an_unrelated_conversation(self):
         self.write(end=None).rename(self.sessions / ('rollout-test-' + self.tid + '.jsonl'))
