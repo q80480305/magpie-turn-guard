@@ -61,7 +61,7 @@
       align-items: start;
     }
     @media (max-width: 900px) {
-      .layout { grid-template-columns: 1fr; }
+      .layout { grid-template-columns: minmax(0, 1fr); }
       .toc { position: static !important; }
     }
     .toc {
@@ -95,6 +95,8 @@
       color: var(--accent);
     }
     .main {
+      min-width: 0;
+      overflow-wrap: anywhere;
       display: flex;
       flex-direction: column;
       gap: 22px;
@@ -130,7 +132,7 @@
       letter-spacing: -0.01em;
     }
     .lead {
-      margin: 0;
+      margin: 0 0 10px;
       color: var(--muted);
       font-size: 15.5px;
     }
@@ -174,7 +176,8 @@
       margin: 0;
       background: var(--code-bg);
       color: var(--code-text);
-      padding: 15px 18px;
+      padding: 15px 90px 15px 18px;
+      white-space: pre-wrap;
       border-radius: 11px;
       overflow-x: auto;
       font-size: 13px;
@@ -191,7 +194,7 @@
       top: 9px;
       right: 10px;
       border: 1px solid rgba(255, 255, 255, 0.18);
-      background: rgba(255, 255, 255, 0.08);
+      background: #263454;
       color: #cbd5e1;
       border-radius: 6px;
       padding: 4px 10px;
@@ -199,7 +202,7 @@
       cursor: pointer;
       transition: background 0.15s;
     }
-    .copy-btn:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
+    .copy-btn:hover { background: #364868; color: #fff; }
     .callout {
       border-radius: 11px;
       padding: 13px 16px;
@@ -213,9 +216,6 @@
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 14px;
       margin: 12px 0;
-    }
-    @media (max-width: 720px) {
-      .grid-2 { grid-template-columns: 1fr; }
     }
     .subcard {
       background: var(--surface-soft);
@@ -241,19 +241,50 @@
       background: var(--surface-soft);
       font-size: 13px;
     }
-    .diagram-box {
-      margin: 14px 0;
-      padding: 16px;
-      background: var(--surface-soft);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      overflow-x: auto;
+    .main a { color: var(--accent); text-underline-offset: 3px; }
+    .main a:hover { text-decoration-thickness: 2px; }
+    .main [id] { scroll-margin-top: 20px; }
+    .route-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
     }
-    .diagram-box svg {
-      display: block;
-      width: 100%;
-      min-width: 660px;
-      height: auto;
+    .route-grid .subcard { padding: 14px; border-top: 3px solid var(--accent); }
+    .route-grid .subcard h3 { font-size: 15px; }
+    .route-grid .subcard p { font-size: 14px; }
+    #pirten table { margin-bottom: 14px; }
+    #pirten tbody th { background: transparent; font-size: 14px; }
+    #pirten td:first-of-type { font-weight: 600; color: var(--ok); }
+    #options td:first-child, #options td:nth-child(2) { white-space: nowrap; }
+    @media (max-width: 720px), (min-width: 901px) and (max-width: 1030px) {
+      .route-grid, .grid-2 { grid-template-columns: minmax(0, 1fr); }
+      .stack, .stack tbody, .stack tr, .stack td, .stack tbody th { display: block; }
+      .stack thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
+      .stack tr { border: 1px solid var(--border); border-radius: 10px; margin: 10px 0; }
+      .stack td, .stack tbody th { padding: 7px 12px; border: 0; }
+      .stack td:first-child, #pirten tbody th { background: var(--surface-soft); border-radius: 10px 10px 0 0; }
+      .stack td[data-label]::before { content: attr(data-label); color: var(--muted); font-size: 13px; margin-right: 9px; }
+      #options td:nth-child(2)::before { content: "默认值"; color: var(--muted); margin-right: 9px; }
+    }
+    @media (max-width: 540px) {
+      .layout { padding: 12px 10px 36px; gap: 12px; }
+      .main { gap: 12px; }
+      section.card, .hero { padding: 18px 15px; }
+      h1 { font-size: 22px; }
+      h2 { display: block; font-size: 18px; }
+      .toc { padding: 12px 10px; }
+      .toc a { padding: 4px 8px; }
+      .code-wrap pre { padding: 45px 12px 12px; }
+      #pirten td[data-label]::before { display: block; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
     }
     footer {
       text-align: center;
@@ -267,13 +298,13 @@
   <div class="layout">
     <nav class="toc">
       <div class="toc-title">文档目录</div>
-      <a href="#why">1. 问题根因与设计原理</a>
-      <a href="#modes">2. 两种守护策略对比</a>
-      <a href="#install">3. 安装、启停与图形面板</a>
+      <a href="#pirten">1. Pirten 交接预警与规则更新</a>
+      <a href="#modes">2. 供应商策略与历史压缩</a>
+      <a href="#install">3. 安装、更新与图形面板</a>
       <a href="#cli">4. 命令行快捷操作</a>
       <a href="#options">5. 配置参数说明</a>
-      <a href="#uninstall">6. 无残留干净卸载</a>
-      <a href="#share">7. 打包发给别人 &amp; GitHub 发布</a>
+      <a href="#uninstall">6. 卸载与本地规则</a>
+      <a href="#share">7. 下载与打包分享</a>
       <a href="#faq">8. 常见问题</a>
     </nav>
 
@@ -281,163 +312,143 @@
       <header class="hero">
         <div class="badges">
           <span class="badge">Magpie 原生网关插件</span>
-          <span class="badge badge-ok">零侵入 · 不断任务</span>
+          <span class="badge badge-ok">Pirten 85% 交接预警</span>
           <span class="badge">v1.5.11 · MIT License</span>
         </div>
-        <h1>百轮守护（<code>magpie-turn-guard</code>）使用与分发说明</h1>
-        <p class="lead">
-          为存在单会话<strong>轮数限制</strong>、<strong>上下文 Token 上限</strong>或需要 <strong>Pirten 合规保护</strong> 的 Magpie 供应商打造。按供应商独立生效，在 Magpie 网关内存层完成历史摘要压缩、跨窗交接或低侵入合规保护，无需改写 Codex 本地数据库，不中断工具链与子代理任务。
-        </p>
+        <h1>百轮守护使用手册</h1>
+        <p class="lead">百轮守护按目标供应商检查请求体大小、助手轮数和上下文 token 数。普通路由可压缩历史，星驰原样转发，Pirten 保留历史并按模型提醒交接。</p>
+        <p><a href="#install">安装插件</a> · <a href="#upgrade">更新交接规则</a> · <a href="#listener">启用自动续跑</a> · <a href="#body-size">排查 HTTP 413</a> · <a href="https://github.com/q80480305/magpie-turn-guard">GitHub 仓库</a></p>
       </header>
 
-      <section class="card" id="why">
-        <h2>1. 问题根因与设计原理</h2>
-        <p>
-          部分上游会对每次 <code>/v1/responses</code>、<code>/v1/chat/completions</code> 或 <code>/v1/messages</code> 请求体内的<strong>连续模型输出块</strong>无状态计数，达到单会话轮数上限（如 100 轮）即拒绝请求；另一些上游（如 OpenMinds）则设有较紧的上下文 Token 上限。而客户端自带的自动压缩在工具密集型任务中往往触发时机不匹配，容易提前撞上红线导致任务中断。
-        </p>
-        <div class="diagram-box" aria-label="百轮守护网关工作流程图">
-          <svg viewBox="0 0 820 175" xmlns="http://www.w3.org/2000/svg">
-            <defs>
-              <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="#5b9bff"/>
-              </marker>
-            </defs>
-            <rect x="12" y="52" width="132" height="68" rx="10" fill="none" stroke="#5b9bff" stroke-width="1.8"/>
-            <text x="78" y="81" text-anchor="middle" fill="currentColor" font-size="13" font-weight="600">Codex / 客户端</text>
-            <text x="78" y="102" text-anchor="middle" fill="#64748b" font-size="11.5">本地完整历史不动</text>
+      <section class="card" id="pirten">
+        <h2>1. Pirten 交接预警与规则更新</h2>
+        <p>助手轮数、累计调用和单次输入分别计算。<strong>任一项达到该模型上限的 85%</strong>，请助手将进度写入项目根目录的 <code>HANDOFF.md</code>。累计调用包含工具调用和重发，输入按本次请求的上下文 token 数估算。</p>
+        <table class="stack" aria-label="Pirten 单会话预警、上限和加分区间">
+          <thead>
+            <tr><th scope="col">模型</th><th scope="col">85% 交接预警</th><th scope="col">单会话上限</th><th scope="col">黄金加分区间</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">GPT（实验性）</th>
+              <td data-label="85% 交接预警">111 轮 / 119 次调用 / 340K 输入</td>
+              <td data-label="单会话上限">130 轮 / 140 次调用 / 400K 输入</td>
+              <td data-label="黄金加分区间">75–130 轮</td>
+            </tr>
+            <tr>
+              <th scope="row">Gemini</th>
+              <td data-label="85% 交接预警">119 轮 / 119 次调用 / 850K 输入</td>
+              <td data-label="单会话上限">140 轮 / 140 次调用 / 1M 输入</td>
+              <td data-label="黄金加分区间">85–140 轮</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>GPT 的黄金加分区间含两端，每场可获一次 +10% 加分，无需刻意凑轮。Gemini 规则保持不变。当前规则详见 <a href="https://free.pirten.com/handoff">Pirten 官方交接指引</a>。</p>
+        <p>例如，GPT 会话只有 90 轮，若累计调用已达 119 次，也会提示交接。预警只提醒保存进度。手动续接时，请在同一项目的新会话中发送 <code>阅读 HANDOFF.md 继续执行</code>。</p>
 
-            <line x1="144" y1="86" x2="188" y2="86" stroke="#5b9bff" stroke-width="1.8" marker-end="url(#arrow)"/>
-
-            <rect x="192" y="42" width="172" height="88" rx="10" fill="none" stroke="#5b9bff" stroke-width="1.8"/>
-            <text x="278" y="70" text-anchor="middle" fill="currentColor" font-size="13" font-weight="600">Magpie onProvider</text>
-            <text x="278" y="91" text-anchor="middle" fill="#64748b" font-size="11.5">匹配目标供应商</text>
-            <text x="278" y="110" text-anchor="middle" fill="#64748b" font-size="11.5">计算连续模型轮数</text>
-
-            <path d="M 364 68 L 424 38" stroke="#5b9bff" stroke-width="1.8" marker-end="url(#arrow)"/>
-            <path d="M 364 104 L 424 132" stroke="#5b9bff" stroke-width="1.8" marker-end="url(#arrow)"/>
-
-            <rect x="428" y="12" width="212" height="54" rx="10" fill="none" stroke="#22c55e" stroke-width="1.8"/>
-            <text x="534" y="35" text-anchor="middle" fill="currentColor" font-size="12.5" font-weight="600">未超阈值（≤ 85 轮）或未命中</text>
-            <text x="534" y="54" text-anchor="middle" fill="#64748b" font-size="11.5">100% 原样直通，零改写</text>
-
-            <rect x="428" y="96" width="212" height="68" rx="10" fill="none" stroke="#f59e0b" stroke-width="1.8"/>
-            <text x="534" y="120" text-anchor="middle" fill="currentColor" font-size="12.5" font-weight="600">超过阈值（&gt; 85 轮）</text>
-            <text x="534" y="139" text-anchor="middle" fill="#64748b" font-size="11.5">锚点折叠摘要 / 新窗交接单</text>
-            <text x="534" y="155" text-anchor="middle" fill="#64748b" font-size="11.5">严格配对 call_id + 轮换缓存键</text>
-
-            <path d="M 640 39 L 686 72" stroke="#5b9bff" stroke-width="1.8" marker-end="url(#arrow)"/>
-            <path d="M 640 130 L 686 98" stroke="#5b9bff" stroke-width="1.8" marker-end="url(#arrow)"/>
-
-            <rect x="690" y="52" width="118" height="68" rx="10" fill="none" stroke="#5b9bff" stroke-width="1.8"/>
-            <text x="749" y="81" text-anchor="middle" fill="currentColor" font-size="13" font-weight="600">上游供应商</text>
-            <text x="749" y="102" text-anchor="middle" fill="#64748b" font-size="11.5">始终 &lt; 100 轮放行</text>
-          </svg>
+        <h3 id="upgrade">更新已有交接规则</h3>
+        <p>更新插件后，在新版插件目录用 Bash 运行以下命令，更新 Codex 全局托管规则和 <code>session-handoff</code> 技能。检查结果应显示「已配置 85% 交接预警」。新开会话后加载新规则。</p>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button">复制</button>
+          <pre><code>./ctl.sh pirten-handoff
+./ctl.sh pirten-handoff --check</code></pre>
         </div>
+        <p>项目已有 <code>AGENTS.md</code> 时，可用 <code>./ctl.sh pirten-handoff --check --project "/项目根目录"</code> 检查。若显示「托管规则待更新」，运行 <code>./ctl.sh pirten-handoff --project "/项目根目录"</code>。手写规则和自定义脚本请按上表核对。</p>
+        <p>面板「复制官方交接配置命令」带有可选的 <code>--fix-config</code>。执行后会在 Codex 全局配置中设置 <code>approvals_reviewer = "user"</code>，影响该配置下的所有供应商。</p>
+
+        <h3 id="listener">启用 Codex 自动续跑</h3>
         <div class="callout callout-ok">
-          <strong>Pirten 自动续跑</strong> 在百轮守护中开启 Pirten 保护，选中 pirten 并勾选「启用 Pirten 交接监听」。插件会自动识别最近一小时在 Codex 已信任的 Git 项目根目录中使用 Pirten 的会话。切换项目后会自动跟随，旧版保存的目录列表会被忽略。健康面板显示「等待受信任项目的 Pirten 会话」时，监听服务已启动。
+          <p>监听默认关闭。打开百轮守护总开关，启用 Pirten 保护，选中 <code>pirten</code> 并勾选「启用 Pirten 交接监听」。健康面板显示「等待受信任项目的 Pirten 会话」时，监听器已启动。它会自动识别最近一小时内在 Codex 已信任的 Git 项目根目录中使用原生 <code>pirten</code> 或 Magpie <code>pirten/模型名</code> 的会话。显式别名只用于网关保护。</p>
           <p>需要 Windows、macOS 或 Linux、支持 TOML 的 Python 3.9+ 和 Codex CLI。安装 Bash 后，监听器会更新项目 AGENTS.md 内的托管交接规则。全局和项目均缺少规则时，监听器会追加项目规则。新会话加载规则后，助手需在上限前写入 HANDOFF.md 并发出交接提示。默认启动独立 CLI 会话。macOS 可改用桌面新对话，默认预填草稿。再勾选「全自动」会由 CLI 执行并打开同一会话，无需手动发送。</p>
-          <p>助手轮数、累计调用或单次输入任一达到上限的 <strong>85%</strong> 时，请写好 <code>HANDOFF.md</code> 并提示交接。累计调用含工具调用与重发，输入按单次请求的上下文 token 数估算。</p>
-          <ul>
-            <li><strong>GPT（实验性）</strong>　上限 130 轮 / 140 次调用 / 400K 输入，预警 111 轮 / 119 次调用 / 340K 输入。</li>
-            <li><strong>Gemini</strong>　上限 140 轮 / 140 次调用 / 1M 输入，预警 119 轮 / 119 次调用 / 850K 输入。</li>
-          </ul>
-          <p>若会话已到限，监听器会根据服务端明确的到限错误核对续接条件。若当前任务仍有工具运行，面板会显示等待状态。到限后 26 小时内收到匹配的结果，监听器会重新核对是否可以自动续接。原会话保留到限提示，后续进度在新会话显示。</p>
+          <p>助手完成交接或服务端明确报告会话到限时，监听器核对项目、会话和工具结果。仍有工具运行时，面板显示等待状态。到限后 26 小时内收到匹配的结果，监听器会重新核对续接条件。原会话保留到限提示，后续进度在新会话显示。</p>
           <p>插件会记录交接指纹和续接线程 ID。macOS 全自动模式在 CLI 成功退出后再次打开同一线程。监听器重启后会核对该线程的完成或到限事件。若启动和最近进展均已超过 15 分钟，且执行结果无法确认，健康面板会提示核对。</p>
         </div>
       </section>
 
       <section class="card" id="modes">
-        <h2>2. 两种守护策略对比</h2>
-        <p>插件支持在图形界面或命令行一键切换两种策略，满足不同复杂度任务的需求：</p>
+        <h2>2. 供应商策略与历史压缩</h2>
+        <p id="why">Magpie 完成路由后，插件在 <code>onProvider</code> 阶段按最终供应商 ID 或目标域名匹配配置。未匹配的请求原样转发。压缩只改变本次请求的副本，客户端保留本地历史。</p>
+        <div class="route-grid">
+          <div class="subcard">
+            <h3>普通供应商</h3>
+            <p>按轮数或 token 选择压缩策略。若请求体超出字节预算，插件会尝试折叠较早的完整轮次，再复核大小。</p>
+          </div>
+          <div class="subcard">
+            <h3>星驰</h3>
+            <p>原样转发并保留缓存键。选中星驰且开启日志后，到达设定轮数时提醒保存进度。<a href="#xingchi">历史回退报错处理</a></p>
+          </div>
+          <div class="subcard">
+            <h3>Pirten 与显式别名</h3>
+            <p>保留历史和会话标识。启用保护后按模型预警，可分别设置脱敏和 Responses 最大输出。<a href="#pirten">预警点与上限</a></p>
+          </div>
+        </div>
+        <p class="callout callout-warn"><strong>85 轮与 85% 的区别</strong>　默认设置下，普通供应商超过 85 轮时触发按轮数压缩，星驰从第 85 轮起提示交接。调整 <code>maxTurns</code> 会改变这两处阈值。Pirten 使用按模型计算的 85% 预警点。</p>
+        <h3>按轮数压缩的两种模式</h3>
         <div class="grid-2">
           <div class="subcard">
-            <h3>锚点摘要压缩续跑（<code>checkpoint</code> · 默认推荐）</h3>
-            <p>
-              保留全部 <code>system</code> / <code>developer</code> 指令与首轮任务说明，将前序轮次按固定步长（如 1–55 轮、1–110 轮）折叠为结构化检查点摘要，同时原样保留最近 <code>30+</code> 轮完整工具调用链。
-            </p>
-            <ul>
-              <li><strong>不丢关键信息：</strong>完整保留用户历次追加指令、最新 <code>update_plan</code> / <code>goal</code> 进度、<code>apply_patch</code> 已改文件清单、子代理结论与关键终端输出。</li>
-              <li><strong>高缓存命中率：</strong>同一阶段连续 55 轮请求前缀字节级完全一致，充分命中上游 Prompt Cache，省流又提速。</li>
-            </ul>
+            <h3>锚点摘要（<code>checkpoint</code>）</h3>
+            <p>默认模式。保留系统与开发者指令和初始任务，按固定步长把早期历史整理为摘要。按默认设置，首次超过 85 轮时通常折叠前 55 轮，保留最近约 30 轮。</p>
           </div>
           <div class="subcard">
             <h3>轻量新会话交接（<code>handoff</code>）</h3>
-            <p>
-              当轮数接近上限时，自动提炼一份精简跨窗任务交接单（<code>&lt;turn-guard-session-handoff&gt;</code>），生成全新的会话缓存键，并仅携带最近 <code>12</code> 轮活跃工具链继续执行。
-            </p>
-            <ul>
-              <li><strong>上下文最干净：</strong>等效于自动在后台开了一个带交接单的新会话，大幅降低超长历史带来的注意力稀释与推理延迟。</li>
-              <li><strong>不断工具循环：</strong>严格检查并保留未闭合的 <code>call_id</code> 配对，工具调用中途交接也不会报参数缺失错误。</li>
-            </ul>
+            <p>将早期上下文整理为精简交接单，默认保留最近约 12 轮。交接单仅用于本次转发。需要 Codex 创建新会话时，请查看 <a href="#listener">Pirten 自动续跑</a>。</p>
           </div>
         </div>
+        <p>保留量会随工具配对和请求体预算调整。折叠 Responses 请求时，插件会核对工具调用与返回结果，避免拆开同一组工具。未完成的调用会保留，找不到安全切分点时跳过折叠。</p>
+        <h3>按 token 压缩与请求体大小保护</h3>
+        <p>OpenMinds 默认按 token 压缩。Responses 请求的预估上下文超过 26 万 token 时，每批折叠约 5 万 token 的早期历史。请求体大小另按 JSON 的 UTF-8 字节数计算，默认预算为 1024 KiB（1 MiB）。<a href="#body-size">超出预算或收到 HTTP 413 时的处理方法</a></p>
       </section>
 
       <section class="card" id="install">
-        <h2>3. 安装、启停与图形面板</h2>
-        <h3>方式 A：从离线文件夹安装</h3>
-        <p>解压插件包后，在终端进入 <code>magpie-turn-guard</code> 目录执行：</p>
+        <h2>3. 安装、更新与图形面板</h2>
+        <h3>从 GitHub 安装</h3>
+        <p>在 Magpie 桌面端「扩展 › 插件」填入 <code>github:q80480305/magpie-turn-guard</code>，或在 macOS、Windows、Linux 的终端执行以下命令。</p>
         <div class="code-wrap">
-          <button class="copy-btn" data-copy="./ctl.sh install">复制</button>
-          <pre><code># macOS / Linux 一键安装并热加载生效（无需重启 Magpie 或 Codex）
-./ctl.sh install
-
-# Windows / macOS / Linux 通用原生命令
-magpie plugin add ./magpie-turn-guard</code></pre>
-        </div>
-
-        <h3>方式 B：从 GitHub 仓库一行命令安装</h3>
-        <p>任何平台（macOS / Windows / Linux）的 Magpie 用户均可直接执行：</p>
-        <div class="code-wrap">
-          <button class="copy-btn" data-copy="magpie plugin add github:q80480305/magpie-turn-guard">复制</button>
+          <button class="copy-btn" type="button">复制</button>
           <pre><code>magpie plugin add github:q80480305/magpie-turn-guard</code></pre>
         </div>
 
-        <h3>图形界面管理（推荐日常使用）</h3>
+        <h3>从离线包安装</h3>
+        <p>从 <a href="https://github.com/q80480305/magpie-turn-guard/releases/latest">GitHub Releases</a> 下载并解压插件 ZIP。在 <code>magpie-turn-guard</code> 文件夹的上一级目录执行以下命令。</p>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button">复制</button>
+          <pre><code>magpie plugin add ./magpie-turn-guard</code></pre>
+        </div>
+        <p>macOS / Linux 也可改用 <code>./magpie-turn-guard/ctl.sh install</code> 安装并启用插件。两种安装命令任选其一。</p>
+        <h3>更新已安装的插件</h3>
+        <p>从 GitHub 默认分支安装时，可在「插件 › 已安装」更新。<code>magpie plugin update</code> 会更新所有可更新的插件。离线安装请下载新包并替换插件文件。使用 Pirten 的用户请同时<a href="#upgrade">检查交接规则</a>，再新开会话。</p>
+        <h3>图形界面管理</h3>
         <ul>
           <li>打开 Magpie 左侧的<strong>「百轮守护」</strong>。设置自动保存，各策略共用总开关和日志设置。</li>
-          <li>在任一策略下点选供应商。在其他策略下点击同一供应商会自动移组，再点已选标签可取消选择。暂停策略会保留选择。</li>
+          <li>在「按 token 压缩」和「按轮数压缩」之间点选同一普通供应商即可切换策略。再点已选标签可取消选择。暂停策略会保留选择。星驰和 Pirten 各有专用卡片。</li>
           <li><strong>按 token 压缩</strong> 适合 OpenMinds 等限制上下文大小的供应商，仅估算 Responses 请求。</li>
           <li><strong>请求体大小保护</strong> 支持 Responses、Chat Completions 和 Anthropic Messages。请选中目标供应商并开启对应策略。在「单独设置供应商预算」中填写最终供应商 ID，例如 <code>relay=768, openminds=2048</code>。</li>
           <li><strong>按轮数压缩</strong> 适合限制单会话模型回复轮数的供应商。可以调整触发轮数、处理模式和保留轮数。</li>
           <li><strong>星驰原样转发</strong> 保留完整历史和缓存键。选中星驰并开启日志后，达到设定轮数（默认 85 轮）时，<code>magpie log</code> 会提示交接。</li>
           <li><strong>会话健康</strong> 每 5 秒读取本机最近一次显式 Pirten 请求快照。网关统计收到的请求和重发，缺少会话标识时显示「—」，宿主重载后清零。监听器从近期 Codex 会话重建助手轮数和用量事件数。面板按模型显示三项指标中最高的提醒级别。输入达到 64% 时提示整理进度，任一指标达到 85% 时提示写交接文件。轮数或调用达到 90%，或输入达到 88% 时加急提醒。GPT 输入的三档提醒分别为 256K、340K、352K，Gemini 为 640K、850K、880K。若交接结果待核对，请先确认已有会话的进度，再使用手动续接按钮。</li>
-          <li><strong>Pirten 合规保护</strong>：支持 <code>pirten</code> 和显式配置的别名。自 <code>v1.3.12</code> 起已彻底移除旧版按调用轮换、历史折叠、提醒注入与 <code>sync-headers</code>；对 <code>pirten</code> 仅保留 <code>compaction</code> 原样透传、敏感凭据与误复制 <code>pirten_ref:</code> 脱敏（保留 Magpie 原生占位符与长整型数字）、可选的 65,535 最大输出设置，以及只读日志预警。已有全局规则时可运行 <code>./ctl.sh pirten-handoff</code> 更新托管规则，再用 <code>./ctl.sh pirten-handoff --check</code> 核对。新会话加载新规则。手写规则请自行核对交接阈值。</li>
-          <li><strong>原生插件开关：</strong>打开 Magpie <strong>设置 › 插件 › 已安装</strong>，找到 <code>magpie-turn-guard</code>（旧版安装显示为原路径/仓库名），可直接拨动开关随时启用/停用，或点击移除按钮卸载。</li>
+          <li><strong>Pirten 合规保护</strong> 支持 <code>pirten</code> 和选中的显式别名。默认开启敏感凭据与误复制 <code>pirten_ref:</code> 脱敏，普通 Responses 请求的最大输出设为 65,535 tokens。含 <code>compaction</code> 项的 Pirten 请求与 <code>/compact</code> 原样透传。</li>
+          <li><strong>插件开关</strong> 在 Magpie「设置 › 插件 › 已安装」中找到 <code>magpie-turn-guard</code>，可启用、暂停或移除插件。</li>
         </ul>
       </section>
 
       <section class="card" id="cli">
-        <h2>4. 命令行快捷操作（<code>ctl.sh</code>）</h2>
+        <h2>4. 命令行快捷操作</h2>
+        <p>在插件目录用 Bash 执行所需命令。管理 Magpie 需要本机安装 Magpie，交接规则脚本需要 Python 3。可先查看插件状态和耗时。</p>
         <div class="code-wrap">
-          <button class="copy-btn" data-copy="./ctl.sh status">复制</button>
-          <pre><code># 查看插件当前开关状态、挂载钩子、调用次数与微秒级平均耗时
-./ctl.sh status
-
-# 临时关闭插件（保留已配置的参数）
-./ctl.sh disable
-
-# 重新启用插件
-./ctl.sh enable
-
-# 切换为「轻量新会话交接」模式（85 轮触发，保留最近 12 轮）
-./ctl.sh mode handoff 85 12
-
-# 切换回默认的「锚点摘要压缩续跑」模式（85 轮触发，保留最近 30 轮）
-./ctl.sh mode checkpoint 85 30
-
-# 清理旧版残留的会话轮换请求头（仅从旧版升级时按需执行一次）
-./ctl.sh clear-headers
-
-# 安装/检查 Pirten 85% 交接预警规则并设置 approvals_reviewer = "user"
-./ctl.sh pirten-handoff --fix-config
-./ctl.sh pirten-handoff --check</code></pre>
+          <button class="copy-btn" type="button">复制</button>
+          <pre><code>./ctl.sh status</code></pre>
         </div>
+        <ul>
+          <li><code>./ctl.sh disable</code> 暂停插件并保留设置。<code>./ctl.sh enable</code> 重新启用。</li>
+          <li><code>./ctl.sh mode handoff 85 12</code> 切换为轻量交接单，设置轮数阈值为 85，保留量为 12 轮。</li>
+          <li><code>./ctl.sh mode checkpoint 85 30</code> 切换回锚点摘要，设置轮数阈值为 85，保留量为 30 轮。</li>
+          <li><code>./ctl.sh pirten-handoff --check</code> 只读检查 Pirten 交接规则。需要更新时请看<a href="#upgrade">规则更新步骤</a>。</li>
+          <li>仅在旧版执行过 <code>sync-headers</code> 时，才需使用 <code>./ctl.sh clear-headers pirten</code> 清理该供应商的旧模板。</li>
+        </ul>
       </section>
 
       <section class="card" id="options">
         <h2>5. 配置参数说明</h2>
-        <table>
+        <table class="stack" aria-label="百轮守护配置参数及默认值">
           <thead>
             <tr>
               <th>参数名</th>
@@ -449,7 +460,7 @@ magpie plugin add ./magpie-turn-guard</code></pre>
             <tr>
               <td><code>enabled</code></td>
               <td><code>true</code></td>
-              <td>中间件内部总开关；设为 <code>false</code> 时所有流量直接跳过处理。</td>
+              <td>中间件总开关。设为 <code>false</code> 时，所有流量直接跳过处理。</td>
             </tr>
             <tr>
               <td><code>mode</code></td>
@@ -459,7 +470,7 @@ magpie plugin add ./magpie-turn-guard</code></pre>
             <tr>
               <td><code>maxTurns</code></td>
               <td><code>85</code></td>
-              <td>按轮数压缩的触发阈值，仅作用于轮数策略组。</td>
+              <td>普通路由超过该轮数时触发按轮数压缩。星驰达到该轮数时可在日志中提醒交接。Pirten 的 85% 预警点独立计算。</td>
             </tr>
             <tr>
               <td><code>turnGuardEnabled</code></td>
@@ -492,14 +503,34 @@ magpie plugin add ./magpie-turn-guard</code></pre>
               <td>单独暂停或启用 Pirten 合规保护（兼容读取旧配置中的 <code>callGuardEnabled</code>），保留已选择的供应商。</td>
             </tr>
             <tr>
+              <td><code>pirtenAliases</code></td>
+              <td><code>[]</code></td>
+              <td>额外按 Pirten 保护的供应商 ID。添加后需选中对应标签。别名仅用于网关保护，优先于星驰识别。</td>
+            </tr>
+            <tr>
+              <td><code>pirtenAutoEnabled</code></td>
+              <td><code>false</code></td>
+              <td>启用 Codex 交接监听。需同时开启总开关与 Pirten 保护，选中 <code>pirten</code> 并满足<a href="#listener">项目和路由条件</a>。</td>
+            </tr>
+            <tr>
+              <td><code>pirtenDesktop</code></td>
+              <td><code>false</code></td>
+              <td>macOS 上交接时打开 Codex 桌面新对话，默认只预填草稿。关闭时由后台 CLI 续跑。</td>
+            </tr>
+            <tr>
+              <td><code>pirtenDesktopAuto</code></td>
+              <td><code>false</code></td>
+              <td>启用桌面模式时，由 CLI 执行并打开同一会话，无需点击发送。</td>
+            </tr>
+            <tr>
               <td><code>pirtenRedactionEnabled</code></td>
               <td><code>true</code></td>
-              <td>仅对 <code>pirten</code> 生效：清理请求副本中的凭据、认证头与误复制 <code>pirten_ref:</code>，保留 Magpie 原生占位符与长整型数字；含 <code>compaction</code> 项的请求原样透传。</td>
+              <td>清理 Pirten 请求副本中的常见凭据、文本中的认证头与误复制的 <code>pirten_ref:</code>，保留 Magpie 原生占位符与长整型数字。含 <code>compaction</code> 项的请求原样透传。</td>
             </tr>
             <tr>
               <td><code>pirtenOutputLimitEnabled</code></td>
               <td><code>true</code></td>
-              <td>仅对 <code>pirten</code> 的普通 Responses 请求生效：将 <code>max_output_tokens</code> 设为 <code>65535</code>，关闭后保留客户端原值；含 <code>compaction</code> 项的请求与 <code>/compact</code> 原样透传。</td>
+              <td>普通 Pirten Responses 请求的 <code>max_output_tokens</code> 设为 <code>65535</code>，关闭后保留客户端原值。含 <code>compaction</code> 项的请求与 <code>/compact</code> 原样透传。</td>
             </tr>
             <tr>
               <td><code>openMindsTokenBudget</code></td>
@@ -514,12 +545,12 @@ magpie plugin add ./magpie-turn-guard</code></pre>
             <tr>
               <td><code>keepRecentTurns</code></td>
               <td><code>30</code></td>
-              <td><code>checkpoint</code> 模式下按轮数压缩时保留的最近完整轮数。</td>
+              <td><code>checkpoint</code> 模式的近期轮数目标。实际保留量取决于工具配对和字节预算。</td>
             </tr>
             <tr>
               <td><code>handoffKeepTurns</code></td>
               <td><code>12</code></td>
-              <td><code>handoff</code> 模式下交接新会话时保留的最近活跃工具链轮数。</td>
+              <td><code>handoff</code> 模式的近期轮数目标。该模式只改变转发的内容。</td>
             </tr>
             <tr>
               <td><code>providers</code></td>
@@ -534,61 +565,38 @@ magpie plugin add ./magpie-turn-guard</code></pre>
             <tr>
               <td><code>rotateCacheKey</code></td>
               <td><code>true</code></td>
-              <td>折叠或交接后自动为 <code>prompt_cache_key</code> 附加阶段后缀（如 <code>-ep1</code>），防止新旧前缀冲突。</td>
+              <td>普通 Responses 请求折叠后，为已有的非空 <code>prompt_cache_key</code> 附加阶段后缀，例如 <code>-ep1</code>。星驰和 Pirten 保留原键。</td>
+            </tr>
+            <tr>
+              <td><code>maxDigestChars</code></td>
+              <td><code>18000</code></td>
+              <td>历史摘要的字符预算。请求体预算较小时，插件可能进一步缩短摘要。</td>
+            </tr>
+            <tr>
+              <td><code>logCompactions</code></td>
+              <td><code>true</code></td>
+              <td>在 <code>magpie log</code> 中记录折叠、大小超限和交接提醒等信息。</td>
             </tr>
           </tbody>
         </table>
       </section>
 
       <section class="card" id="uninstall">
-        <h2>6. 无残留干净卸载</h2>
-        <p>插件本身不在 Codex 目录写入任何文件，也不后台生成额外数据库。卸载时提供两种级别清理：</p>
-        <div class="code-wrap">
-          <button class="copy-btn" data-copy="./ctl.sh uninstall">复制</button>
-          <pre><code># 1. 标准干净卸载：从 Magpie 移除插件，并自动清理 plugins.json、备份引用、图标缓存与插件目录记录
-./ctl.sh uninstall
-
-# 2. 彻底物理清除：执行上述全部清理后，连同当前插件源码文件夹自身一并删除，不留任何文件
-./ctl.sh uninstall --purge</code></pre>
-        </div>
-        <p>如果是通过 GitHub 或 <code>magpie plugin add</code> 安装的用户，也可以直接运行 <code>magpie plugin rm magpie-turn-guard</code> 或在 Magpie 图形界面的「设置 › 插件」中点击移除。</p>
+        <h2>6. 卸载与本地规则</h2>
+        <p>可在 Magpie 的「设置 › 插件」中移除插件，或在插件目录执行 <code>./ctl.sh uninstall</code>，移除插件及相关 Magpie 配置。</p>
+        <p>若还需移除托管的全局规则和 <code>session-handoff</code> 技能，请在卸载前运行 <code>./ctl.sh pirten-handoff --remove</code>。加上 <code>--project "/项目根目录"</code> 可同时移除该项目的托管规则。项目中的 <code>HANDOFF.md</code> 和 <code>CODEX_HOME/magpie-turn-guard</code> 下的监听记录由用户管理。</p>
+        <p class="callout callout-warn"><strong>删除目录前请备份。</strong> <code>./ctl.sh uninstall --purge</code> 会连同当前插件目录及其内容一起删除。</p>
       </section>
 
       <section class="card" id="share">
-        <h2>7. 如何打包发给别人 &amp; 上传 GitHub 仓库</h2>
-        <h3>一、直接打包发给朋友（微信 / Telegram / 飞书 / 邮件）</h3>
-        <p>
-          插件代码为纯前端与标准 ES Module 脚本，<strong>零第三方依赖、无需编译构建、不含任何个人账号或密钥</strong>。运行内置打包命令即可生成自动剔除 <code>.DS_Store</code>、<code>.git</code> 等杂项的标准离线压缩包：
-        </p>
+        <h2>7. 下载与打包分享</h2>
+        <p>可直接分享 <a href="https://github.com/q80480305/magpie-turn-guard">GitHub 仓库</a> 或 <a href="https://github.com/q80480305/magpie-turn-guard/releases/latest">最新发布包</a>。解压后打开 <code>manual.html</code> 即可离线阅读随包手册。</p>
+        <p>如需自行打包，请在只含待发布文件的插件目录运行以下命令。默认在上一级目录生成带版本号的 ZIP 文件。</p>
         <div class="code-wrap">
-          <button class="copy-btn" data-copy="./ctl.sh pack">复制</button>
-          <pre><code># 在插件目录下执行，默认在上级目录生成 magpie-turn-guard-v1.5.11.zip
-./ctl.sh pack</code></pre>
+          <button class="copy-btn" type="button">复制</button>
+          <pre><code>./ctl.sh pack</code></pre>
         </div>
-        <p>解压 <code>magpie-turn-guard-v1.5.11.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./magpie-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
-
-        <h3>二、能否上传到 GitHub 仓库？</h3>
-        <div class="callout callout-ok">
-          <strong>完全可以公开或私有上传到 GitHub，而且非常推荐！</strong> Magpie 原生支持直接从 GitHub 仓库安装插件并按需一键检查更新。
-        </div>
-        <p>目录内已为你配置好标准的 <code>package.json</code>（含 <code>magpie</code> 插件清单字段）、<code>LICENSE</code>（MIT 开源协议）与 <code>.gitignore</code>，且已核验不包含任何本机路径或敏感凭据。只需按以下三步即可发布到 GitHub：</p>
-        <div class="code-wrap">
-          <button class="copy-btn" data-copy="git init && git add . && git commit -m 'feat: initial release of magpie-turn-guard'">复制</button>
-          <pre><code>cd magpie-turn-guard
-git init
-git add .
-git commit -m "feat: initial release of magpie-turn-guard"
-
-# 关联 GitHub 仓库并推送
-git branch -M main
-git remote add origin https://github.com/q80480305/magpie-turn-guard.git
-git push -u origin main</code></pre>
-        </div>
-        <p>推送完成后：</p>
-        <ul>
-          <li>别人安装只需一行命令：<code>magpie plugin add github:q80480305/magpie-turn-guard</code>（或在 Magpie 图形界面插件栏填入 <code>github:q80480305/magpie-turn-guard</code>）。</li>
-          <li>通过 GitHub 默认分支安装后，Magpie 检测到新提交时会在「插件 › 已安装」显示更新。用户可以在插件页开启自动更新，或运行 <code>magpie plugin update</code> 更新所有可更新的插件。</li>
-        </ul>
+        <p>打包脚本会扫描插件目录，跳过 <code>.git</code>、<code>node_modules</code> 和部分临时文件。<strong>本地的 <code>HANDOFF.md</code> 也可能被打包。</strong> 分享前请检查 ZIP 文件清单，排除项目资料、凭据与其他本地文件。</p>
       </section>
 
       <section class="card" id="faq">
@@ -596,14 +604,14 @@ git push -u origin main</code></pre>
         <h3>Q1：我在 Magpie 里用的是聚合路由组（如 <code>group/group</code> 或 <code>auto/gpt-6.2-sol</code>），插件还会生效吗？</h3>
         <p>会生效。Magpie 完成路由后，插件在 <code>onProvider</code> 阶段按最终供应商 ID 或目标域名匹配生效范围，并应用该供应商的压缩策略。未匹配的请求原样通过。</p>
 
-        <h3>Q2：如果我还用了其他同样限制 100 轮或 80 轮的中转站，可以一起守护吗？</h3>
-        <p>可以。打开 Magpie 左侧的「百轮守护」页面，把那个中转站的供应商 ID 勾选上（或在域名匹配框里填入它的 API 域名），再把触发阈值调到对应上限减去 10–15 轮即可。</p>
+        <h3>Q2：如何为其他有轮数限制的中转站设置阈值？</h3>
+        <p>在「按轮数压缩」选中目标供应商并调整「模型回复超过」。该组共用一个轮数阈值。请为任务收尾和验证留出余量，并检查目标网关的请求体大小限制。</p>
 
         <h3>Q3：插件会修改或删除 Codex 客户端里看到的历史聊天记录吗？</h3>
         <p>不会。插件仅在请求发往上游供应商前压缩内存副本中的早期上下文，保留 Codex 本地聊天记录、代码变更记录与会话文件。</p>
 
-        <h3>Q4：升级到 v1.3.12 后，Pirten 还需要同步 HTTP 会话轮换请求头吗？</h3>
-        <p>不需要。Pirten 管理员不建议篡改会话标识或自动折叠历史，<code>v1.3.12</code> 已彻底移除会话轮换与 <code>sync-headers</code>。若此前在旧版本执行过 <code>./ctl.sh sync-headers</code>，执行一次 <code>./ctl.sh clear-headers</code> 清理旧模板头即可。达到当前模型的 85% 交接预警点时，请按官方 <code>HANDOFF.md</code>（<code>https://free.pirten.com/handoff</code>）开新会话继续。</p>
+        <h3>Q4：Pirten 还需要同步会话请求头吗？</h3>
+        <p>不需要。自 v1.3.12 起已移除会话轮换和 <code>sync-headers</code>。旧版清理方法见<a href="#cli">命令行快捷操作</a>。长任务请按<a href="#pirten">当前模型的 85% 预警点</a>保存进度。</p>
 
         <h3>Q5：本地更新了插件代码，为什么 Magpie 桌面端「百轮守护」界面没看到变化？</h3>
         <p>Magpie 后端会立即热加载磁盘上的中间件逻辑，但桌面端对已打开过的插件页会缓存 <code>&lt;iframe&gt;</code>（离开页面 10 分钟后才会卸载）。只需在 <strong>扩展 › 插件</strong> 将「百轮守护」先关再开（约 2 秒且不断网关），即可立刻刷新看到标题旁的版本号与最新界面。</p>
@@ -613,14 +621,14 @@ git push -u origin main</code></pre>
         <p>若显示「接口代码里有认证头」或疑似凭据/误复制引用，请在「Pirten 合规保护」中检查敏感信息脱敏开关（默认开启），插件会在发出的上下文副本中清理常见凭据、认证头（含空值与占位凭据）和误复制 <code>pirten_ref:</code>，并保留 Magpie 原生占位符与长整型数字。</p>
         <p>携带 <code>type: "compaction"</code> 的 Pirten Responses 请求及 <code>/compact</code> 会始终原样透传，避免破坏服务端 vault 引用（Issue #6）。</p>
 
-        <h3>Q7：Pirten 的 429 为什么还可能被计入未通过？</h3>
+        <h3>Q7：Pirten 返回 HTTP 429 时如何处理？</h3>
         <p>按管理员最新回复，免费站无需绑卡且不按固定金额扣额度；额度提示或 <code>429</code> 通常是短期并发/限流或当日额度限制。自 <code>v1.5.3</code> 起，自动续跑遇到 HTTP 429 时会按递增退避（15 秒至 15 分钟，最长 26 小时窗口）并优先用 <code>codex exec resume</code> 复用原续接会话重试，桌面全自动模式会延后至实际进展后再打开窗口，避免被桌面端提前加锁；若原续接会话已被桌面端占用且确认无人工改动，会自动切换到新的无锁会话继续重试。检测到已有新会话、人工接手或认证/非瞬态错误时立即停止。若持续每次立即 429，请查看 <code>/usage</code> 并贴报错截图供 Pirten 排查。</p>
         <h3>Q8：Pirten 提示 max_output_tokens 怎么办？</h3>
         <p>在「Pirten 合规保护」中检查 Responses 最大输出开关。默认开启，普通 Responses 请求会覆盖客户端上限为 65,535 tokens，关闭则保留客户端原值。含 compaction 标记的请求与 <code>/compact</code> 仍原样透传。实际输出受上游限制，长任务可分段继续。</p>
 
-        <h3>Q9：星驰提示“会话历史回退或前缀滑窗篡改”怎么办？</h3>
-        <p>星驰会校验已发送的历史前缀。自 v1.5.10 起，插件通过最终供应商 ID（<code>xingchiapi</code>、<code>xingchi</code> 及其数字后缀）、名称“星驰”或 <code>xingchiapi.com</code> 及其子域名识别星驰，并原样转发请求。已报错时请保存进度，检查客户端自动压缩及其他代理的滑窗设置，再用 <code>/new</code> 新开会话，带上目标、已完成项和下一步。</p>
-        <h3>Q10：切换供应商后为什么会提示“body 过大”或 HTTP 413？</h3>
+        <h3 id="xingchi">Q9：星驰提示“会话历史回退或前缀滑窗篡改”怎么办？</h3>
+        <p>星驰会校验已发送的历史前缀。自 v1.5.10 起，插件通过最终供应商 ID（<code>xingchiapi</code>、<code>xingchi</code> 及带 <code>-2</code> 等数字后缀的 ID）、名称“星驰”或 <code>xingchiapi.com</code> 及其子域名识别星驰，并原样转发请求。请确认该 ID 没有误填为 Pirten 别名。已报错时请保存进度，检查客户端自动压缩及其他代理的滑窗设置，再用 <code>/new</code> 新开会话，带上目标、已完成项和下一步。</p>
+        <h3 id="body-size">Q10：切换供应商后为什么会提示“body 过大”或 HTTP 413？</h3>
         <p>客户端可能重新发送完整历史。图片和工具输出即使没有触发轮数或 token 阈值，也可能超过目标网关的字节限制。请在「请求体大小保护」里按目标供应商设置预算，并为网关后续处理留出余量。</p>
         <p>普通路由会尝试折叠较早的完整轮次并复核大小，可能少于平时设置的保留轮数。插件保留初始任务、系统与开发者指令、当前用户输入、最后一轮和工具配对。星驰和 Pirten（含已配置的别名）保留历史。<code>/compact</code> 原样转发。</p>
         <p>若找不到安全切分点，插件保留历史，失败后不会自动重发。开启日志后用 <code>magpie log</code> 查看提示。单条输入、附件或工具定义过大时，请分批发送或保存进度后用 <code>/new</code> 交接。若请求在进入插件前已被拒绝，请检查客户端或前置代理的限制。</p>
@@ -635,8 +643,7 @@ git push -u origin main</code></pre>
   <script>
     document.querySelectorAll(".copy-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const codeEl = btn.parentElement.querySelector("code");
-        const text = codeEl ? codeEl.innerText.trim() : (btn.getAttribute("data-copy") || "");
+        const text = btn.parentElement.querySelector("code").textContent.trim();
         try {
           await navigator.clipboard.writeText(text);
           const prev = btn.textContent;
