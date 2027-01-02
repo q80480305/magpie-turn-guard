@@ -5,6 +5,8 @@ dist/
 *.zip
 *.tgz
 *.log
+/HANDOFF.*.md
+__pycache__/
 
 /page/session.css
 /page/listener.css
