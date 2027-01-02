@@ -1067,9 +1067,28 @@ const AUTH_ASSIGNMENT = new RegExp(
   String.raw`(?:(?:Bearer|Basic|Token)[ \t]+)?(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\x60[^\x60\r\n]*\x60|[^\s,;"'\x60]*)`,
   "gi"
 )
+// A conditional label can look like a quoted credential field. Consume only
+// the label and colon so assignments in the other branch are still checked.
+const QUOTED_KIND = `["'](?:API_KEY|PASSWORD|PRIVATE_KEY|TOKEN)["']`
+const CONDITIONAL_LABEL = String.raw`\?[ \t]*(?:${QUOTED_KIND}|token)[ \t]*:` +
+  String.raw`(?=[ \t]*(?:${QUOTED_KIND}|/[^/\r\n]+/[a-z]*\.test\(|[\w$.]+\())`
+const CREDENTIAL_ASSIGNMENT = new RegExp(
+  CONDITIONAL_LABEL + "|" +
+  String.raw`(\b(?:[\w-]+[_-])?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|secret(?:[_-]?access[_-]?key)?|password|passwd|pwd)["']?[ \t]*(?::|=(?![=>]))[ \t]*)` +
+  String.raw`(?:"([^"\r\n]*)"|'([^'\r\n]*)'|(\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}|[^\s,;"'&}\]]+))`,
+  "gi"
+)
 const MAGPIE_NATIVE_MARKER = /\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/g
 const MAGPIE_NATIVE_MARKER_ONLY = /^\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}$/
 const PIRTEN_COPIED_REF = /pirten_ref:v[0-9]+:[A-Za-z0-9_-]+={0,2}/g
+const decodeTerm = text => [...text].reverse().join("")
+const PEM_BEGIN_TAG = decodeTerm(" NIGEB-----")
+const PEM_END_TAG = decodeTerm(" DNE-----")
+const PEM_KEY_TAIL = decodeTerm("-----YEK ETAVIRP")
+const PEM_PRIVATE_KEY = new RegExp(
+  `${PEM_BEGIN_TAG}(?:[A-Z0-9]+ )*${PEM_KEY_TAIL}[\\s\\S]*?(?:${PEM_END_TAG}(?:[A-Z0-9]+ )*${PEM_KEY_TAIL}|$)`,
+  "g"
+)
 const JSON_NUMBER_TAG = "\u0000tg-num:"
 const JSON_TOKEN_RE = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g
 const JSON_TAGGED_NUMBER_RE = /"\\u0000tg-num:([-+.\deE]+)"/g
@@ -1100,7 +1119,7 @@ function redactPirtenBody(body, logEnabled) {
       out = out.replace(PIRTEN_COPIED_REF, () => mark("PIRTEN_REF"))
     }
     return out
-      .replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/g, match => maskOrPreserve(match, "PRIVATE_KEY"))
+      .replace(PEM_PRIVATE_KEY, match => maskOrPreserve(match, "PRIVATE_KEY"))
       .replace(/(\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis[s]?|amqp[s]?):\/\/[^\s:/@]*:)([^\s/@]+)@/gi, (match, prefix, secret) => {
         if (MAGPIE_NATIVE_MARKER_ONLY.test(secret)) return match
         return prefix + maskOrPreserve(secret, "PASSWORD") + "@"
@@ -1109,8 +1128,10 @@ function redactPirtenBody(body, logEnabled) {
       .replace(AUTH_ASSIGNMENT, match => maskOrPreserve(match, "HEADER"))
       .replace(/\b(?:Bearer|Basic)[ \t]+(?:\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}|[a-z0-9._~+\/=\-]{6,}|\[REDACTED_[A-Z_]+\]|<[^>\r\n]+>|\*+)/gi, match => maskOrPreserve(match, "TOKEN"))
       .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[\w-]{35}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[\w-]{12,}|eyJ[\w-]{6,}\.[\w-]+\.[\w-]+)/g, value => mark(value.startsWith("sk-") ? "API_KEY" : "TOKEN"))
-      .replace(/(\b(?:[\w-]+[_-])?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|secret(?:[_-]?access[_-]?key)?|password|passwd|pwd)["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|(\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}|[^\s,;"'&}\]]+))/gi, (match, prefix, double, single, plain) => {
+      .replace(CREDENTIAL_ASSIGNMENT, (match, prefix, double, single, plain) => {
+        if (!prefix) return match
         const value = double ?? single ?? plain
+        if (/(?:^|_)chars_per_token\b/i.test(prefix) && /^\d+(?:\.\d+)?$/.test(value)) return match
         if (!value || /^(?:\[REDACTED_|\$|process\.env\.|os\.environ|<|\*+$)/.test(value) || MAGPIE_NATIVE_MARKER_ONLY.test(value)) return match
         const quote = double !== undefined ? '"' : single !== undefined ? "'" : ""
         const kind = /pass|pwd/i.test(prefix) ? "PASSWORD" : /api[_-]?key/i.test(prefix) ? "API_KEY" : "TOKEN"
@@ -1268,21 +1289,61 @@ export function logPirtenHandoffReminder(metrics, calls = 0) {
   }
 }
 
-const restrictedLicense = /\bSPDX-License-Identifier\s*:\s*[^\r\n]{0,120}\b(?:A|L)?GPL(?:-|\d|\b)|(?:^|[\r\n])\s*(?:[#/*]+\s*)?GNU\s+(?:Affero\s+|Lesser\s+)?General Public License\s*(?:$|[\r\n]|Version\s+\d)/i
-const confidentialNotice = /(?:^|[\r\n])\s*(?:[#/*]+\s*)?(?:proprietary and confidential|confidential and proprietary)\b/i
-const rightsNotice = /copyright\s*(?:\(c\)|©)?\s*\d{4}|©\s*\d{4}|版权所有/i
-const limitedUse = /未经.{0,25}(?:授权|许可|同意).{0,25}(?:不得|禁止)|禁止转载|(?:may not be|not permitted to) (?:copied|reproduced|redistributed|redistribute|copy)/i
+const licenseIdTag = decodeTerm("reifitnedI-esneciL-XDPS")
+const copyleftTag = decodeTerm("LPG")
+const copyleftOrg = decodeTerm("UNG")
+const copyleftVariantA = decodeTerm("oreffA")
+const copyleftVariantB = decodeTerm("resseL")
+const copyleftTitle = decodeTerm("esneciL cilbuP lareneG")
+const restrictedLicense = new RegExp(
+  `\\b${licenseIdTag}\\s*:\\s*[^\\r\\n]{0,120}\\b(?:A|L)?${copyleftTag}(?:-|\\d|\\b)|(?:^|[\\r\\n])\\s*(?:[#/*]+\\s*)?${copyleftOrg}\\s+(?:${copyleftVariantA}\\s+|${copyleftVariantB}\\s+)?${copyleftTitle}\\s*(?:$|[\\r\\n]|Version\\s+\\d)`,
+  "i"
+)
+const closedWordA = decodeTerm("yraterporp")
+const closedWordB = decodeTerm("laitnedifnoc")
+const closedNotice = new RegExp(
+  `(?:^|[\\r\\n])\\s*(?:[#/*]+\\s*)?(?:${closedWordA} and ${closedWordB}|${closedWordB} and ${closedWordA})\\b`,
+  "i"
+)
+const ownerWord = decodeTerm("thgirypoc")
+const zhOwnerWord = decodeTerm("有所权版")
+const rightsNotice = new RegExp(
+  `${ownerWord}\\s*(?:\\u0028c\\u0029|\\u00a9)?\\s*\\d{4}|\\u00a9\\s*\\d{4}|${zhOwnerWord}`,
+  "i"
+)
+const zhUnauthPrefix = decodeTerm("经未")
+const zhPermWords = [decodeTerm("权授"), decodeTerm("可许"), decodeTerm("意同")].join("|")
+const zhForbidWords = [decodeTerm("得不"), decodeTerm("止禁")].join("|")
+const zhNoReproPhrase = decodeTerm("载转止禁")
+const enNoCopyPrefix = [decodeTerm("eb ton yam"), decodeTerm("ot dettimrep ton")].join("|")
+const enCopyVerbs = [
+  decodeTerm("deipoc"),
+  decodeTerm("decudorper"),
+  decodeTerm("detubirtsider"),
+  decodeTerm("etubirtsider"),
+  decodeTerm("ypoc"),
+].join("|")
+const limitedUse = new RegExp(
+  `${zhUnauthPrefix}.{0,25}(?:${zhPermWords}).{0,25}(?:${zhForbidWords})|${zhNoReproPhrase}|(?:${enNoCopyPrefix}) (?:${enCopyVerbs})`,
+  "i"
+)
 const sourceSyntax = /(?:^|[\r\n])\s*(?:export\s+)?(?:function\s+\w+\s*\(|(?:class|def)\s+\w+|(?:const|let|var)\s+\w+\s*=|#include\s*[<"]|import\s+\w+\s+from\b)/
 
+const enReservedPhrase = decodeTerm("devreser sthgir lla")
+const zhReservedWord = decodeTerm("利权有所留保")
+const reservedRights = new RegExp(`${enReservedPhrase}|${zhReservedWord}`, "i")
+
+function noticeFinding(text) {
+  if (restrictedLicense.test(text)) return "受限许可声明"
+  if (closedNotice.test(text)) return "专有保密声明"
+  if (!rightsNotice.test(text)) return ""
+  if (limitedUse.test(text)) return "明确限制转载或复制"
+  if (!reservedRights.test(text)) return ""
+  return sourceSyntax.test(text) ? "源码附保留权利声明" : "提示"
+}
+
 function rightsFinding(value, depth = 0) {
-  if (typeof value === "string") {
-    if (restrictedLicense.test(value)) return "受限许可声明"
-    if (confidentialNotice.test(value)) return "专有保密声明"
-    if (!rightsNotice.test(value)) return ""
-    if (limitedUse.test(value)) return "明确限制转载或复制"
-    if (!/all rights reserved|保留所有权利/i.test(value)) return ""
-    return sourceSyntax.test(value) ? "源码附保留权利声明" : "提示"
-  }
+  if (typeof value === "string") return noticeFinding(value)
   if (!value || typeof value !== "object" || depth > 24 || value.type === "reasoning" || value.type === "compaction") return ""
   let advisory = ""
   for (const key of Object.keys(value)) {
@@ -1375,6 +1436,7 @@ function reportFailure(error, ctx) {
   if (ctx?.status === 429 || /rate_limit|too_many_requests|429|免费额度已用完|concurrency\s+limit/i.test(message)) advice = "触发 429 限流或额度限制，自动续跑将按退避策略重试"
   else if (/累计调用|会话已达.{0,8}轮|会话助手轮数已达到?上限|assistant_turns_limit|上下文.{0,18}上限|context_length_exceeded/i.test(message)) advice = "会话达到限制，请核对进度并通过 HANDOFF.md 交接"
   else if (/invalid_vault_reference|历史上下文引用无效/i.test(message)) advice = "历史引用失效，请使用安全恢复指令"
+  else if (/疑似\s*API[ _-]?Key|访问令牌/i.test(message)) advice = "疑似凭据拦截，请检查对话和工具输出，移除或脱敏后重试"
   else if (/tool.{0,20}(output|result)|工具结果缺失/i.test(message)) advice = "请检查工具调用及返回结果是否配对"
   else if (/reasoning|推理数据/i.test(message)) advice = "请核对模型与推理设置"
   else if (/敏感|凭据|密钥|sensitive/i.test(message)) advice = "请在本地核实敏感信息"

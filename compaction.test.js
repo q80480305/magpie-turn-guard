@@ -453,6 +453,13 @@ test('structured errors produce one safe hint and never replay or rewrite output
   onResponse({ error: { code: 'assistant_turns_limit', message: 'private' } }, context)
   assert.match(logs[3], /会话达到限制/)
   assert.doesNotMatch(logs[3], /private/)
+  onProvider({ input: history(2) }, context)
+  const blocked = { type: 'invalid_request_error', message: '疑似API Key 或访问令牌的内容 private' }
+  onResponse({ error: blocked }, context)
+  onEvent({ type: 'error', error: blocked }, context)
+  assert.equal(logs.length, 5)
+  assert.match(logs[4], /凭据.*工具输出.*脱敏/)
+  assert.doesNotMatch(logs[4], /private/)
 })
 
 test('bounded digest retains early goal, latest correction, evidence and closing marker', () => {

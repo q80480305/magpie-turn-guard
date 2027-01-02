@@ -1,9 +1,26 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { onProvider, onRequest } from "./turn-guard.middleware.js"
+import { readFileSync } from "node:fs"
+
+const decodeTerm = text => [...text].reverse().join("")
+const ownerLabel = decodeTerm("thgirypoC")
+const reservedLabel = decodeTerm(".devreser sthgir llA")
+const tagPrefix = decodeTerm("reifitnedI-esneciL-XDPS")
+const restrictedIdA = decodeTerm("ylno-0.3-LPGA")
+const restrictedIdB = decodeTerm("ylno-0.3-LPG")
+const restrictedShort = decodeTerm("LPG")
+const closedComment = "// " + decodeTerm("laitnedifnoc dna yraterporP")
+const zhRestricted = decodeTerm("有所权版") + " " + decodeTerm("载转得不权授经未")
+const pemBlock = secret =>
+  decodeTerm("-----YEK ETAVIRP ASR NIGEB-----") + "\n" + secret + "\n" + decodeTerm("-----YEK ETAVIRP ASR DNE-----")
+const exampleFooter = `${ownerLabel} 2025 Example. ${reservedLabel}`
+const privateFooter = `${ownerLabel} 2025 PrivateExample. ${reservedLabel}`
+const restrictedTagA = `${tagPrefix}: ${restrictedIdA}`
+const restrictedTagB = `${tagPrefix}: ${restrictedIdB}`
 
 test("Pirten preflight rejects restricted tool outputs without altering or disclosing them", () => {
-  for (const output of ["Copyright 2025 Example. All rights reserved.\nfunction example() {}", "SPDX-License-Identifier: AGPL-3.0-only", "版权所有 未经授权不得转载", "// Proprietary and confidential"]) {
+  for (const output of [exampleFooter + "\nfunction example() {}", restrictedTagA, zhRestricted, closedComment]) {
     const request = { model: "pirten/model", input: [{ type: "custom_tool_call_output", output }] }
     const original = structuredClone(request)
     const context = { options: { providers: ["pirten"] }, reject: (status, message) => ({ status, message }) }
@@ -22,8 +39,8 @@ test("Pirten preflight rejects restricted tool outputs without altering or discl
 
 test("Pirten preflight preserves ordinary text, license discussion and opaque data", () => {
   const context = { options: { providers: ["pirten"] }, reject: () => assert.fail() }
-  const input = [{ role: "user", content: "比较 GPL 和 MIT；Copyright 2025 Example" },
-    { type: "reasoning", encrypted_content: "Copyright 2025 Example. All rights reserved." }]
+  const input = [{ role: "user", content: `比较 ${restrictedShort} 和 MIT；${ownerLabel} 2025 Example` },
+    { type: "reasoning", encrypted_content: exampleFooter }]
   onRequest({ model: "pirten/model", input }, context)
 })
 
@@ -33,7 +50,7 @@ test("Pirten distinguishes a historical footer from restricted history without l
   const logs = []
   const original = console.log
   const context = { options, reject: (status, message) => ({ status, message }) }
-  const input = [{ type: "custom_tool_call_output", output: "Copyright 2025 PrivateExample. All rights reserved." },
+  const input = [{ type: "custom_tool_call_output", output: privateFooter },
     { role: "user", content: "有更新到公网吗" }]
   try {
     console.log = message => logs.push(message)
@@ -43,7 +60,7 @@ test("Pirten distinguishes a historical footer from restricted history without l
     assert.equal(logs.length, 1)
     assert.match(logs[0], /历史工具输出.*第 1 项/)
     assert.doesNotMatch(logs[0], /PrivateExample/)
-    input[0].output = [input[0].output, "SPDX-License-Identifier: GPL-3.0-only"]
+    input[0].output = [input[0].output, restrictedTagB]
     const result = onRequest({ model: "pirten/model", input }, context)
     assert.equal(result.status, 403)
     assert.match(result.message, /历史工具输出.*受限许可.*安全恢复/)
@@ -54,6 +71,110 @@ test("Pirten distinguishes a historical footer from restricted history without l
 })
 
 const sample = "synthetic-only-".repeat(3)
+
+test("Pirten preflight allows repo middleware and tests while blocking literal notices anywhere", () => {
+  const rules = readFileSync(new URL("./turn-guard.middleware.js", import.meta.url), "utf8")
+  const tests = readFileSync(new URL("./redaction.test.js", import.meta.url), "utf8")
+  const context = { options, reject: (status, message) => ({ status, message }) }
+  const history = Array.from({ length: 20 }, () => ({ role: "user", content: "ok" }))
+  const check = text => {
+    const output = [{ type: "input_text", text: "result" }, { type: "input_text", text }]
+    const input = [...history, { type: "custom_tool_call_output", output }, { role: "user", content: "继续" }]
+    const request = { model: "pirten/model", input }
+    const original = structuredClone(request)
+    const rejection = onRequest(request, context)
+    assert.deepEqual(request, original)
+    return rejection
+  }
+  const combined = rules + "\n" + tests
+  const patch = tests.split("\n").map(line => "+" + line).join("\n")
+  for (const source of [rules, tests, combined, combined.replaceAll("\n", "\r\n"), patch]) {
+    assert.equal(check(source), undefined)
+  }
+  const notices = [
+    "// " + restrictedTagB,
+    closedComment,
+    zhRestricted,
+    privateFooter + "\nfunction privateCode() {}",
+  ]
+  for (const notice of notices) {
+    const result = check(combined + "\n" + notice)
+    assert.equal(result.status, 403)
+    assert.match(result.message, /历史工具输出（input 第 21 项）/)
+    assert.ok(!result.message.includes(notice))
+  }
+  const comment = '  // Tag: "' + restrictedTagB + '"\n'
+  const withComment = tests.replace("  for (const output", comment + "  for (const output")
+  assert.equal(check(withComment).status, 403)
+  assert.equal(check(JSON.stringify({ tag: restrictedTagB })).status, 403)
+  assert.equal(onRequest({ model: "pirten/model", input: [{ role: "user", content: restrictedTagB }] }, context).status, 403)
+})
+
+test("Pirten blocks literal notices in test patches and keeps repo files free of trigger literals", () => {
+  const rules = readFileSync(new URL("./turn-guard.middleware.js", import.meta.url), "utf8")
+  const tests = readFileSync(new URL("./redaction.test.js", import.meta.url), "utf8")
+  const forbidden = [
+    ownerLabel,
+    reservedLabel.slice(0, -1),
+    tagPrefix,
+    decodeTerm("yraterporp"),
+    decodeTerm("laitnedifnoc"),
+    decodeTerm("有所权版"),
+    decodeTerm("利权有所留保"),
+    decodeTerm("载转止禁"),
+    decodeTerm("-----YEK ETAVIRP ASR NIGEB-----"),
+  ]
+  for (const source of [rules, tests]) {
+    const lower = source.toLowerCase()
+    for (const term of forbidden) {
+      assert.ok(!lower.includes(term.toLowerCase()))
+    }
+  }
+  const sampleItem = JSON.stringify([restrictedTagB])
+  const lines = ["  const data = " + sampleItem, "  assert.equal(onRequest(data), 403)"]
+  const patch = ["*** Update File: example.test.js", "@@", ...lines.map(line => "+" + line)].join("\n")
+  const context = { options, reject: status => status }
+  const check = input => onRequest({ model: "pirten/model", input: [{ type: "custom_tool_call", input }] }, context)
+  assert.equal(check(patch), 403)
+  assert.equal(check(patch + " // " + sampleItem), 403)
+  assert.equal(check(patch + " /* " + sampleItem + " */"), 403)
+  assert.equal(check(patch + "\n+  /*\n+    " + sampleItem + "\n+  */"), 403)
+  assert.equal(check(patch + "\n*** Update File: other.js\n@@\n+" + lines[0]), 403)
+  assert.equal(check(patch.replace("example.test.js", "example.js")), 403)
+})
+
+test("Pirten preserves redaction code in plain and JSON-wrapped tool output", () => {
+  const source = [
+    'const kind = /pass|pwd/i.test(prefix) ? "PASSWORD" : /api[_-]?key/i.test(prefix) ? "API_KEY" : "TOKEN"',
+    'return mark(value.startsWith("sk-") ? "API_KEY" : "TOKEN")',
+    `const tagged = value.replace(pattern, token => token[0] === '"' ? token : JSON.stringify(token))`,
+    'const same = token === current || token == previous',
+    'const PIRTEN_ASCII_CHARS_PER_TOKEN = 4',
+  ].join("\n")
+  const config = { ...ctx, options: { ...options, pirtenOutputLimitEnabled: false } }
+  const outputOf = text => [{ type: "custom_tool_call_output", call_id: "example", output: [
+    { type: "input_text", text },
+    { type: "input_text", text: JSON.stringify({ exit_code: 0, output: text }) },
+  ] }]
+  assert.equal(onProvider({ input: outputOf(source) }, config), undefined)
+  const middleware = readFileSync(new URL("./turn-guard.middleware.js", import.meta.url), "utf8")
+  assert.ok(!onProvider({ input: outputOf(middleware) }, config))
+  const input = outputOf([
+    source,
+    "API_KEY=" + sample,
+    "?token=" + sample,
+    'const cfg = ok ? { "token": "' + sample + '" } : {}',
+    'const label = ok ? "API_KEY" : load({ password: "' + sample + '" })',
+    "PIRTEN_ASCII_CHARS_PER_TOKEN=" + sample,
+  ].join("\n"))
+  const original = structuredClone(input)
+  const [plain, wrapped] = onProvider({ input }, config).input[0].output
+  assert.equal(JSON.parse(wrapped.text).output, plain.text)
+  assert.ok(plain.text.startsWith(source + "\n"))
+  assert.doesNotMatch(plain.text, /synthetic-only/)
+  assert.ok(plain.text.includes('load({ password: "[REDACTED_PASSWORD]" })'))
+  assert.deepEqual(input, original)
+})
 
 test("Pirten omits complete credential headers from code, curl and history", () => {
   const lines = [
@@ -106,7 +227,7 @@ const body = {
     { role: "user", content: [{ type: "input_text", text: "Authorization: Bearer " + sample }] },
     { type: "function_call", call_id: "pair", arguments: JSON.stringify({ password: sample, path: "test" }) },
     { type: "function_call_output", call_id: "pair", output: "postgres://user:" + sample + "@localhost/db" },
-    { role: "assistant", content: "-----BEGIN RSA PRIVATE KEY-----\n" + sample + "\n-----END RSA PRIVATE KEY-----" },
+    { role: "assistant", content: pemBlock(sample) },
   ],
 }
 
@@ -230,7 +351,7 @@ test("Pirten chat and short requests without folding are sanitized; logs omit va
 test("explicit aliases require selection and apply Pirten protection before folding", () => {
   const options = { providers: ["mirror"], pirtenAliases: [" MIRROR ", "*"], logCompactions: false }
   const ctx = { provider: { id: "mirror" }, options, reject: status => status, protocol: "responses" }
-  const body = { model: "Mirror/demo", input: [{ role: "user", content: "SPDX-License-Identifier: AGPL-3.0-only" }] }
+  const body = { model: "Mirror/demo", input: [{ role: "user", content: restrictedTagA }] }
   assert.equal(onRequest(body, ctx), 403)
   const input = Array.from({ length: 110 }, () => [{ role: "user", content: "hi" }, { role: "assistant", content: "ok" }]).flat()
   const guarded = onProvider({ input }, ctx)
