@@ -46,6 +46,7 @@ class DesktopTests(unittest.TestCase):
                 result = runner["completed_session"](path, project, 5.5)
                 self.assertEqual(result, ("magpie", "pirten/model", None if level == "unknown" else level))
 
+    @patch('sys.platform', 'darwin')
     def test_open_completed_thread_after_exit_without_resubmitting(self):
         thread_id = "12345678-1234-1234-1234-123456789abc"
         for show, failure in ((False, None), (True, None), (True, OSError())):
@@ -1169,7 +1170,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 return False
             return True
 
-        with patch('subprocess.Popen', side_effect=fake_popen), \
+        with patch('subprocess.run'), patch('subprocess.Popen', side_effect=fake_popen), \
                 patch.dict(runner['watch'].__globals__, watch_stdin=lambda: disconnect_first,
                            show_thread=Mock()) as scope, \
                 patch('shutil.which', return_value=None), \
@@ -1208,7 +1209,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 return False
             return True
 
-        with patch('subprocess.Popen', side_effect=fake_popen), \
+        with patch('subprocess.run'), patch('subprocess.Popen', side_effect=fake_popen), \
                 patch.dict(runner['watch'].__globals__, watch_stdin=lambda: disconnect_second,
                            show_thread=Mock()) as scope, \
                 patch('shutil.which', return_value=None), \
@@ -1558,7 +1559,7 @@ class RateLimitRetryTests(unittest.TestCase):
         runner['record_status'](state_path, history, digest, 'retrying')
 
         env = dict(os.environ, CODEX_HOME=str(self.root), PATH=str(self.root) + os.pathsep + os.environ.get('PATH', ''))
-        cmd = [sys.executable, '-I', '-u', str(script), '--managed', str(self.project)]
+        cmd = [sys.executable, '-I', '-u', str(script), '--managed', '--legacy-cli', str(self.project)]
         p1 = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         p2 = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
@@ -1820,6 +1821,7 @@ class RateLimitRetryTests(unittest.TestCase):
             self.project / 'HANDOFF.md', (self.now + 1, 'b' * 64), history, False)
         self.assertEqual((action, code, status), ('cancel', 12, 'failed'))
 
+    @patch('sys.platform', 'darwin')
     def test_show_thread_waits_for_real_progress_and_skips_config_warnings(self):
         with patch('subprocess.Popen') as spawn, patch('subprocess.run') as opener:
             proc = spawn.return_value.__enter__.return_value
@@ -1967,7 +1969,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 return False
             return True
 
-        with patch('subprocess.Popen', side_effect=fake_popen), \
+        with patch('subprocess.run'), patch('subprocess.Popen', side_effect=fake_popen), \
                 patch.dict(runner['watch'].__globals__, watch_stdin=lambda: disconnect_one,
                            show_thread=Mock()) as scope, \
                 patch('shutil.which', return_value=None), \
@@ -1999,7 +2001,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 return False
             return True
 
-        with patch('subprocess.Popen', side_effect=fake_popen), \
+        with patch('subprocess.run'), patch('subprocess.Popen', side_effect=fake_popen), \
                 patch.dict(runner['watch'].__globals__, watch_stdin=lambda: disconnect_two,
                            show_thread=Mock()) as scope, \
                 patch('shutil.which', return_value=None), \

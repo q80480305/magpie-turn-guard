@@ -171,10 +171,12 @@
         <div class="field">
           <label class="check-item"><input type="checkbox" id="pirten-auto">启用 Pirten 交接监听</label>
           <p class="hint" id="pirten-auto-status" aria-live="polite"></p>
-          <label class="check-item"><input type="checkbox" id="pirten-desktop">交接时打开 Codex 桌面新对话（macOS）</label>
+          <label class="check-item"><input type="checkbox" id="pirten-desktop">交接时打开 Codex 桌面新对话（macOS / Windows）</label>
           <label class="check-item"><input type="checkbox" id="pirten-desktop-auto">全自动：直接执行并打开同一会话，无需点发送</label>
-          <p class="hint">全自动模式收到 Pirten 会话到限错误后，会核对工具结果和项目进度，符合条件时自动新建会话继续。HTTP 429 限流会等待后重试。仅开启桌面新对话时预填草稿，关闭桌面选项则在后台执行。</p>
-          <p class="hint">后台 CLI 使用工作区写权限。插件通过 Bash 在项目 AGENTS.md 中补充缺失的交接规则或更新旧版托管规则。</p>
+          <label class="check-item"><input type="checkbox" id="pirten-stop-on-failure" checked>后台使用独立对话，单次失败即停止（推荐）</label>
+          <p class="hint">在受信任的 Git 项目根目录选择 pirten/模型名。桌面全自动模式通过 Codex App Server 开新对话，失败即停。仅开启桌面新对话会预填草稿。</p>
+          <p class="hint">独立任务分别用 HANDOFF.&lt;对话 ID&gt;.md 保存进度。原生子代理可能共用 140 次上限，账户额度与并发仍由 Pirten 统一计算。</p>
+          <p class="hint">关闭桌面后在后台续接，取消后台独立对话将使用旧版 CLI 及 429 退避。插件用 Python 更新项目 AGENTS.md 托管规则，续接使用工作区写权限。</p>
         </div>
         <div class="pirten-guide-title">合规声明与官方交接说明</div>
         <p class="hint">

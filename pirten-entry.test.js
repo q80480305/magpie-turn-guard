@@ -48,7 +48,7 @@ test('an unexpected watcher exit recovers the handoff written during the outage 
 async function exerciseWatcher(t, interrupt) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'pirten-')))
   mkdirSync(join(root, 'page'))
-  for (const file of ['server.js', 'snapshot.js', 'pirten-auto.py', 'ctl.sh', 'package.json']) {
+  for (const file of ['server.js', 'snapshot.js', 'pirten-auto.py', 'pirten-rules.py', 'ctl.sh', 'package.json']) {
     copyFileSync(new URL(file, import.meta.url), join(root, file))
   }
   const { default: turnGuard } = await import(pathToFileURL(join(root, 'server.js')).href)
@@ -88,7 +88,7 @@ async function exerciseWatcher(t, interrupt) {
   })
   t.mock.method(console, 'log', (...args) => logs.push(args.join(' ')))
   t.mock.method(console, 'error', (...args) => logs.push(args.join(' ')))
-  const options = { pirtenAutoEnabled: true, providers: ['pirten'] }
+  const options = { pirtenAutoEnabled: true, pirtenStopOnFailure: false, providers: ['pirten'] }
   const status = () => readFileSync(join(root, 'page', 'listener.css'), 'utf8')
   try {
     await turnGuard({}, { ...options, providers: ['other'] })
@@ -208,6 +208,9 @@ test('settings keep Pirten aliases and Xingchi out of both folding groups', () =
   const { fields, ui } = settingsForm()
   ui.fillForm({ providers: ['pirten'], pirtenAutoEnabled: true, pirtenAutoProject: '/legacy' })
   assert.equal(ui.collectForm().pirtenAutoEnabled, true)
+  assert.equal(ui.collectForm().pirtenStopOnFailure, true)
+  ui.fillForm({ providers: ['pirten'], pirtenStopOnFailure: false })
+  assert.equal(ui.collectForm().pirtenStopOnFailure, false)
   assert.equal('pirtenAutoProject' in ui.collectForm(), false)
   ui.fillForm({ providers: ['mirror'], pirtenAliases: ['Mirror', 'mirror', '*', 'invalid/id'] })
   assert.deepEqual(Array.from(ui.collectForm().pirtenAliases), ['mirror'])
@@ -358,6 +361,9 @@ test('health panel reports 429 retries, exhaustion and pending tools independent
   values['--guard-result'] = '16'
   render()
   assert.match(fields['health-result'].textContent, /上次续接有工具未返回/)
+  values['--guard-result'] = '18'
+  render()
+  assert.match(fields['health-result'].textContent, /本次续接失败，已停止自动重试/)
   assert.equal(fields['health-listener'].textContent, '监听就绪 1 / 1')
   assert.equal(fields['health-resume'].dataset.review, 'true')
   values['--guard-total'] = '0'

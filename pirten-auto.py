@@ -12,8 +12,9 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 if sys.platform == "win32":
     import msvcrt
@@ -31,10 +32,11 @@ MAX_RETRY_WINDOW = 26 * 3600
 MAX_LOCK_FALLBACKS = 4
 STARTING_STALE_SECONDS = 15 * 60
 CLI_EXIT_GRACE_SECONDS = 30
+CHECKPOINT = '已更新 HANDOFF.md，若本轮到限请自动续接。'
 
 
 def use_utf8_stdio():
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError):
@@ -96,7 +98,18 @@ def same_project(cwd, project):
 
 
 def supported_source(meta):
-    return meta.get('source') in ('cli', 'vscode', 'exec', 'appServer') and not meta.get('forked_from_id')
+    return (meta.get('source') in ('cli', 'vscode', 'exec', 'appServer')
+            and not meta.get('forked_from_id') and not meta.get('parent_thread_id')
+            and not meta.get('subagent_history_start_ordinal')
+            and (not meta.get('session_id') or meta.get('session_id') == meta.get('id')))
+
+
+def session_provider(meta, desktop):
+    provider = meta.get('model_provider')
+    # Desktop records the OpenAI transport. route() still requires an explicit pirten/ model.
+    if provider == 'openai' and desktop:
+        return 'magpie'
+    return provider if provider in ('pirten', 'magpie') else None
 
 
 # Pirten counts assistant turns or calls, independently of local token_count events.
@@ -254,9 +267,13 @@ def rate_limit_error(error):
 
 
 class Session:
-    def __init__(self, path, project):
+    def __init__(self, path, project, desktop=False):
         self.path = path
         self.project = project
+        self.desktop = desktop
+        self.checkpoint_at = 0
+        self.scoped = False
+        self.transport = self.tree_id = None
         self.offset = 0
         self.mtime = 0
         self.identity = None
@@ -276,9 +293,10 @@ class Session:
         self.request_count = 0
         self.inherited = self.from_handoff = self.retried = False
         self.manual_input = False
+        self.no_relay = False
         self.inherited_prompt = None
         self.reply_iteration = None
-        self.unsafe = self.mixed = self.limited = self.confirmed = self.rate_limited = False
+        self.malformed = self.mixed = self.limited = self.confirmed = self.rate_limited = False
         self.failed = self.stopped = self.limit_event = self.rate_limit_event = False
         self.active = False
         self.succeeded = False
@@ -290,7 +308,7 @@ class Session:
         with self.path.open('rb') as stream:
             stat = os.fstat(stream.fileno())
             if self.identity != stat.st_ino or stat.st_size < self.offset:
-                self.__init__(self.path, self.project)
+                self.__init__(self.path, self.project, self.desktop)
                 self.identity = stat.st_ino
             stream.seek(self.offset)
             if not self.offset:
@@ -301,9 +319,11 @@ class Session:
                 meta = record.get('payload') or {}
                 if record.get('type') != 'session_meta' or not same_project(meta.get('cwd'), self.project):
                     return
-                self.session_id = meta.get('id') or self.path.name
+                self.session_id = meta.get('id') if isinstance(meta.get('id'), str) and meta['id'] else self.path.name
+                self.tree_id = meta.get('session_id')
                 if supported_source(meta):
-                    self.provider = meta.get('model_provider')
+                    self.transport = meta.get('model_provider')
+                    self.provider = session_provider(meta, self.desktop)
                     self.source = meta.get('source')
                 self.offset = stream.tell()
             for line in stream:
@@ -321,6 +341,8 @@ class Session:
         if category == 'event_msg' and kind == 'task_started':
             self.turn = data.get('turn_id')
             self.started = self.last_activity = timestamp(record)
+            self.checkpoint_at = 0
+            self.scoped = False
             self.turns += 1
             self.in_model_group = False
             self.active = bool(self.turn)
@@ -333,7 +355,7 @@ class Session:
             self.limit_event = self.rate_limit_event = False
             self.cells.clear()
             if self.pending.keys() - self.wait_deadlines.keys():
-                self.unsafe = True
+                self.malformed = True
             self.request_count = len(self.requests)
             return
         # A terminal event can reach the rollout before the final tool result.
@@ -346,7 +368,7 @@ class Session:
             return
         if not self.active:
             if self.limited and category == 'response_item' and (kind in TOOL_PAIRS or data.get('role') == 'user'):
-                self.unsafe = True
+                self.malformed = True
             if category == 'event_msg' and kind == 'turn_aborted':
                 self.limited = self.confirmed = self.rate_limited = False
             return
@@ -372,12 +394,21 @@ class Session:
                 self.assistant_turns += 1
                 self.metrics_at = self.last_activity
             self.in_model_group = model_item
-            if kind == 'message' and data.get('role') == 'user' and self.provider in ('pirten', 'magpie'):
+            if kind == 'message' and data.get('role') == 'user' and self.provider:
                 self.user_message(data.get('content'))
+            elif (self.model and kind == 'message' and data.get('role') == 'assistant'
+                  and data.get('phase') == 'commentary' and data.get('status') == 'completed'):
+                parts = data.get('content')
+                if (isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
+                        and parts[0].get('type') == 'output_text'
+                        and isinstance(parts[0].get('text'), str)
+                        and self.normalize_file(parts[0]['text'].strip()) == CHECKPOINT):
+                    self.scoped = self.own_file in parts[0]['text']
+                    self.checkpoint_at = timestamp(record)
             elif data.get('execution') != 'server' and kind in TOOL_PAIRS:
                 key = data.get('call_id')
                 if not key or key in self.pending or key in self.retired_waits:
-                    self.unsafe = True
+                    self.malformed = True
                     return
                 self.pending[key] = (TOOL_PAIRS[kind], data.get('name'))
                 if kind == 'function_call' and data.get('name') == 'wait':
@@ -415,9 +446,20 @@ class Session:
                                     (self.rate_limit_event and not data.get('error') and not message)))
                 self.succeeded = bool(self.model and message and not data.get('error') and not self.failed
                                       and not self.mixed and not self.stopped)
-                self.confirmed = self.succeeded and confirms_handoff(message)
+                self.confirmed = self.succeeded and confirms_handoff(self.normalize_file(message))
                 if self.confirmed:
+                    self.scoped = self.own_file in message
                     self.reply_iteration = opening_iteration(message)
+
+    @property
+    def own_file(self):
+        return 'HANDOFF.' + self.session_id + '.md'
+
+    def normalize_file(self, message):
+        if (isinstance(message, str) and valid_thread_id(self.session_id)
+                and self.tree_id == self.session_id and 'HANDOFF.md' not in message):
+            return message.replace(self.own_file, 'HANDOFF.md')
+        return message
 
     def retire_old_waits(self):
         # Only retire the poll after a later user turn has actually progressed.
@@ -435,7 +477,7 @@ class Session:
             return
         expected, name = self.pending.get(key, (None, None))
         if not key or expected != kind:
-            self.unsafe = True
+            self.malformed = True
             return
         del self.pending[key]
         poll = self.wait_deadlines.pop(key, None)
@@ -449,11 +491,13 @@ class Session:
         if isinstance(content, str):
             content = [{'type': 'input_text', 'text': content}]
         if not isinstance(content, list) or not content:
-            self.unsafe = True
+            self.malformed = True
             return
         parts = [p.get('text', '').strip() for p in content if p.get('type') == 'input_text']
         if parts and all(p.startswith(('# AGENTS.md instructions', '<environment_context>', '<current_time_reminder>')) for p in parts):
             return
+        self.checkpoint_at = 0
+        self.scoped = False
         text = ' '.join(parts).strip()
         self.user_messages += 1
         if self.provider and len(parts) == len(content) == 1 and text == RETRY_PROMPT and (
@@ -461,7 +505,8 @@ class Session:
             self.retried = True
             return
         if self.provider and not self.requests and len(parts) == len(content) == 1:
-            if text == PROMPT or re.fullmatch(r'本次交接为第 [0-9]{1,6} 版迭代。' + re.escape(PROMPT), text):
+            opening = re.sub(r'HANDOFF\.' + UUID_RE.pattern + r'\.md', 'HANDOFF.md', text)
+            if opening == PROMPT or re.fullmatch(r'本次交接为第 [0-9]{1,6} 版迭代。' + re.escape(PROMPT), opening):
                 self.from_handoff = True
                 return
             match = re.match(
@@ -480,33 +525,45 @@ class Session:
                         self.add_request(task)
                     return
         if len(parts) != len(content):
-            self.unsafe = True
+            self.malformed = True
             return
         self.manual_input = True
         self.add_request(text)
 
     def add_request(self, text):
+        if STOP_REQUEST.search(text):
+            self.stopped = True
         # Never trim away a qualification, include tool text or relay a mixed-media request.
         if (not text or len(text) > 400 or PRIVATE.search(text)
                 or text.startswith(('<', '#', '原会话因 Pirten', '原续接会话因 Pirten',
                                     '请先阅读项目根目录的 HANDOFF.md', '本次交接为第 ', '上一次请求触发 HTTP 429'))):
-            self.unsafe = True
+            self.no_relay = True
             return
-        if STOP_REQUEST.search(text):
-            self.stopped = True
         if len(self.requests) >= 32:
-            self.unsafe = True
+            self.malformed = True
             return
         self.requests.append(text)
 
-    def candidate(self, modified):
-        if self.complete and self.confirmed and not self.pending and self.started <= modified <= self.finished:
+    @property
+    def unsafe(self):
+        return self.malformed or self.no_relay
+
+    def candidate(self, modified, native=False):
+        if self.scoped and not native:
+            return None
+        # A pre-flight checkpoint alone never ends a turn. Require an actual terminal cap and
+        # an unchanged file written within that turn, before the main assistant's explicit signal.
+        checkpoint = (native and self.limited and not self.failed and not self.mixed and not self.stopped and not self.malformed
+                      and modified <= self.checkpoint_at <= self.finished)
+        if (self.complete and (self.confirmed or checkpoint) and not self.pending
+                and self.started <= modified <= self.finished):
             return self.provider, self.model, self.effort
 
     def recovery(self, current=None, history=None):
         if self.pending:
             return 10, None
         if (not self.limited or self.failed or self.stopped or self.unsafe or self.mixed or not self.complete
+                or self.checkpoint_at
                 or not self.model or ((self.inherited or self.from_handoff) and not self.calls)):
             return 11, None
         if self.from_handoff and not self.requests and current and current[0] <= self.started:
@@ -554,6 +611,7 @@ def session_files(root, cache, since):
 
 def changed_sessions(root, project, cache, since):
     found = []
+    desktop = desktop_gateway(root.parent)
     # Windows may defer updating mtime while Codex holds the rollout open.
     # Keep following a known session while its events are still recent.
     for cached, (key, session) in list(cache.items()):
@@ -562,9 +620,9 @@ def changed_sessions(root, project, cache, since):
     for path, key in session_files(root, cache, since):
         try:
             old, session = cache.get(path, (None, None))
-            if old != key:
-                if not session or old[1] >= key[1]:
-                    session = Session(path, project)
+            if old != key or session.desktop != desktop:
+                if not session or old[1] >= key[1] or session.desktop != desktop:
+                    session = Session(path, project, desktop)
                 session.read()
                 cache[path] = (key, session)
             if session.session_id:
@@ -574,7 +632,7 @@ def changed_sessions(root, project, cache, since):
     return found
 
 
-def trusted_projects(home):
+def codex_config(home):
     # Magpie may use Python 3.9/3.10, before tomllib joined the standard library.
     try:
         import tomllib
@@ -585,9 +643,31 @@ def trusted_projects(home):
             from pip._vendor import tomli as tomllib
     try:
         text = (home / 'config.toml').read_text(encoding='utf-8-sig')
-        projects = tomllib.loads(text).get('projects', {})
+        return tomllib.loads(text)
     except FileNotFoundError:
-        return set()
+        return {}
+
+
+def desktop_gateway(home):
+    """Recognize Magpie's local Desktop bridge without trusting the openai label on its own."""
+    try:
+        config = codex_config(home)
+        provider = config['model_providers']['magpie']
+        if provider.get('wire_api', 'responses') != 'responses':
+            return False
+        desktop = urlsplit(config['openai_base_url'])
+        cli = urlsplit(provider['base_url'])
+        return (desktop.scheme == cli.scheme and desktop.scheme in ('http', 'https')
+                and desktop.hostname == cli.hostname and desktop.hostname in ('127.0.0.1', '::1', 'localhost')
+                and desktop.port is not None and desktop.port == cli.port
+                and desktop.path.rstrip('/') == '/backend-api/codex' and cli.path.rstrip('/') == '/v1'
+                and all(not (url.username or url.password or url.query or url.fragment) for url in (desktop, cli)))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
+        return False
+
+
+def trusted_projects(home):
+    projects = codex_config(home).get('projects', {})
     if not isinstance(projects, dict):
         raise ValueError('invalid Codex projects')
     trusted, excluded = set(), set()
@@ -612,7 +692,8 @@ def trusted_projects(home):
 class ProjectRoute:
     """Follow routing metadata without retaining prompts or tool output."""
 
-    def __init__(self):
+    def __init__(self, desktop=False):
+        self.desktop = desktop
         self.offset = 0
         self.project = None
         self.provider = None
@@ -628,15 +709,15 @@ class ProjectRoute:
                 record = json.loads(first)
                 meta = record.get('payload') or {}
                 cwd = meta.get('cwd')
-                if (record.get('type') != 'session_meta' or not supported_source(meta)
-                        or meta.get('model_provider') not in ('magpie', 'pirten')
+                provider = session_provider(meta, self.desktop)
+                if (record.get('type') != 'session_meta' or not supported_source(meta) or not provider
                         or not isinstance(cwd, str) or not Path(cwd).is_absolute()):
                     return
                 project = Path(cwd).resolve(strict=True)
                 if project not in trusted:
                     return
                 self.project = project
-                self.provider = meta['model_provider']
+                self.provider = provider
                 self.offset = stream.tell()
             else:
                 stream.seek(self.offset)
@@ -674,13 +755,14 @@ def has_pending_work(home, project, now):
 
 def discover_projects(home, trusted, cache, now):
     selected = set()
+    desktop = desktop_gateway(home)
     recent = {}
     since = now - 3600
     for path, key in session_files(home / 'sessions', cache, since):
         old, probe = cache.get(path, (None, None))
-        if key != old:
-            if not old or old[0] != key[0] or old[1] >= key[1]:
-                probe = ProjectRoute()
+        if key != old or probe.desktop != desktop:
+            if not old or old[0] != key[0] or old[1] >= key[1] or probe.desktop != desktop:
+                probe = ProjectRoute(desktop)
             try:
                 probe.read(path, trusted)
             except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
@@ -835,12 +917,18 @@ def handoff(path):
     return read_handoff(path)[0]
 
 
+def open_link(url):
+    if sys.platform == 'win32':
+        os.startfile(url)
+    else:
+        subprocess.run(['/usr/bin/open', '-b', 'com.openai.codex', url], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=True)
+
+
 def open_desktop(project, model, opening=PROMPT):
     prompt = f"本次交接使用 Pirten 的 {model}。请先核对当前项目。" + opening
     query = urlencode({"path": str(project), "prompt": prompt}, quote_via=quote)
-    subprocess.run(["/usr/bin/open", "-b", "com.openai.codex", "codex://threads/new?" + query],
-                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                   timeout=10, check=True)
+    open_link('codex://threads/new?' + query)
     print("已请求打开 Codex 桌面新对话，请核对项目和 Pirten 模型后发送。", flush=True)
 
 
@@ -849,12 +937,10 @@ def show_thread(thread_id):
         print("会话 ID 无效，未打开桌面。请勿重复发送。", flush=True)
         return False
     try:
-        subprocess.run(["/usr/bin/open", "-b", "com.openai.codex", "codex://threads/" + thread_id],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=10, check=True)
+        open_link('codex://threads/' + thread_id)
         return True
     except (OSError, subprocess.SubprocessError):
-        print("桌面打开失败，CLI 仍在运行，请勿重复发送。", flush=True)
+        print("桌面打开失败，请在 Codex 历史中查看原会话，勿重复发送。", flush=True)
         return False
 
 
@@ -1020,7 +1106,7 @@ def follow_cli_progress(sessions, project, thread_id, child):
             path = find_session_file(sessions, project, thread_id)
             if path is None:
                 return None
-            child = Session(path, project)
+            child = Session(path, project, desktop_gateway(sessions.parent))
         elif unchanged(child):
             return child
         elif not safe_relpath(sessions, child.path):
@@ -1203,7 +1289,7 @@ def load_history(path, lock=None):
         raise ValueError("invalid state")
     for digest, status in history.items():
         if not re.fullmatch(r"[a-f0-9]{64}", digest) or status not in (
-                "starting", "failed", "uncertain", "completed", "draft", "retrying", "waiting_tools"):
+                "starting", "failed", "uncertain", "completed", "draft", "retrying", "stopped", "waiting_tools"):
             raise ValueError("invalid state entry")
     return history
 
@@ -1351,7 +1437,7 @@ def find_session_file(sessions_root, project, thread_id, relpath=None):
         return matches[0]
     for path in matches:
         try:
-            session = Session(path, project)
+            session = Session(path, project, desktop_gateway(sessions_root.parent))
             session.read()
             if session.session_id == thread_id:
                 return path
@@ -1469,7 +1555,7 @@ def inspect_child_thread(sessions, project, thread_id, relpath=None):
     if thread_file is None:
         return None, None, None
     try:
-        child = Session(thread_file, project)
+        child = Session(thread_file, project, desktop_gateway(sessions.parent))
         child.read()
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return thread_file, None, None
@@ -1627,7 +1713,7 @@ def prepare_locked_thread_fallback(retry, sessions, project, target, history, de
         if source_file is None:
             return ("cancel", 12, "uncertain", "原会话记录已变化，已取消 429 自动重试。")
         try:
-            source = Session(source_file, project)
+            source = Session(source_file, project, desktop_gateway(sessions.parent))
             source.read()
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return ("cancel", 11, "uncertain", "原会话记录无法读取，已取消 429 自动重试。")
@@ -1865,7 +1951,7 @@ def check_pending_retry(retry, now, recent, sessions, project, target, current, 
     if source_file is None:
         return ("cancel", 12, "uncertain", "原会话记录已变化，已取消 429 自动重试。")
     try:
-        source = Session(source_file, project)
+        source = Session(source_file, project, desktop_gateway(sessions.parent))
         source.read()
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return ("cancel", 11, "uncertain", "原会话记录无法读取，已取消 429 自动重试。")
@@ -1971,7 +2057,255 @@ def recover_legacy_rate_limit_retry(state_path, retry_path, history, sessions, p
     return recovered
 
 
-def watch(project, home, binary, managed=False, desktop=False, show=False, watch_since_ms=None):
+class ThreadError(Exception):
+    """A failed or unconfirmed turn must never be resubmitted automatically."""
+
+
+def start_turn(binary, session, prompt, validate, show=False, resume=None, on_thread=None):
+    """Use Codex's local JSONL API. No fork, inherited transcript or caller-supplied session id."""
+    command = [binary, 'app-server', '--stdio', '--disable', 'multi_agent', '--disable', 'multi_agent_v2']
+    with subprocess.Popen(command, cwd=session.project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace') as process:
+        lines = cli_lines(process, process.stdout)
+
+        def send(method, params, request=None):
+            msg = {'method': method, 'params': params}
+            if request is not None:
+                msg['id'] = request
+            process.stdin.write(json.dumps(msg) + '\n')
+            process.stdin.flush()
+
+        def receive(request=None):
+            deadline = time.monotonic() + 45
+            for line in lines:
+                if request is not None and time.monotonic() > deadline:
+                    raise ThreadError('Codex 未确认请求')
+                if line is None:
+                    continue
+                event = json.loads(line)
+                if 'method' in event and 'id' in event:
+                    # No authority to answer a permission or user-input request on someone's behalf.
+                    raise ThreadError('请在 Codex 中处理审批或补充输入')
+                if request is None:
+                    return event
+                if event.get('id') == request:
+                    if not isinstance(event.get('result'), dict):
+                        raise ThreadError('Codex 拒绝了请求')
+                    return event['result']
+            raise ThreadError('Codex 连接已关闭')
+
+        try:
+            send('initialize', {'clientInfo': {'name': 'magpie_turn_guard', 'title': 'Magpie Turn Guard',
+                                               'version': '1.5.11'}}, 1)
+            receive(1)
+            send('initialized', {})
+            params = {'cwd': str(session.project), 'model': session.model, 'modelProvider': session.transport,
+                      'sandbox': 'workspace-write', 'approvalPolicy': 'on-request', 'approvalsReviewer': 'user'}
+            if resume:
+                if not valid_thread_id(resume):
+                    raise ThreadError('无效对话')
+                params['threadId'] = resume
+            if not validate():
+                raise ThreadError('交接条件已变化')
+            send('thread/resume' if resume else 'thread/start', params, 2)
+            result = receive(2)
+            thread = result['thread']
+            tid = thread['id']
+            if (not valid_thread_id(tid) or thread.get('sessionId') != tid or tid == session.session_id
+                    or (resume and tid != resume) or thread.get('forkedFromId') or thread.get('parentThreadId')
+                    or thread.get('source') not in ('vscode', 'appServer', 'cli') or thread.get('ephemeral')
+                    or (not resume and thread.get('turns')) or not same_project(thread.get('cwd'), session.project)
+                    or result.get('model') != session.model or result.get('modelProvider') != session.transport
+                    or result.get('sandbox', {}).get('type') != 'workspaceWrite'
+                    or result.get('approvalPolicy') != 'on-request' or result.get('approvalsReviewer') != 'user'
+                    or not validate()):
+                raise ThreadError('无法确认独立对话、权限、模型或项目')
+            if on_thread:
+                on_thread(tid)
+            turn = {'threadId': tid, 'input': [{'type': 'text', 'text': prompt}]}
+            if session.effort:
+                turn['effort'] = session.effort
+            send('turn/start', turn, 3)
+            turn_id = receive(3)['turn']['id']
+            answer = ''
+            opened = False
+            while True:
+                event = receive()
+                data = event.get('params') or {}
+                if data.get('threadId') != tid:
+                    continue
+                if event.get('method') == 'item/completed' and data.get('turnId') == turn_id:
+                    item = data.get('item') or {}
+                    if show and not opened and item.get('type') != 'userMessage':
+                        opened = True
+                        show_thread(tid)
+                    if item.get('type') == 'agentMessage':
+                        answer = item.get('text', '')
+                if event.get('method') == 'turn/completed' and data['turn']['id'] == turn_id:
+                    if data['turn']['status'] != 'completed':
+                        raise ThreadError('对话未正常完成')
+                    return tid, answer
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                stop_process(process)
+
+
+def converse(binary, home, project, prompt, resume=None, show=False):
+    """An explicit CLI request from a trusted Codex conversation, never a watched inbox."""
+    caller = os.environ.get('CODEX_THREAD_ID')
+    if (not valid_thread_id(caller) or (resume is not None and not valid_thread_id(resume))
+            or not prompt or PRIVATE.search(prompt) or project not in trusted_projects(home)):
+        raise ThreadError('请核对调用对话、项目信任与输入范围')
+    sessions = home / 'sessions'
+    _, source, _ = inspect_child_thread(sessions, project, caller)
+    if (not source or not source.complete or source.session_id != caller or source.tree_id != caller
+            or not source.active or not source.model or source.mixed or source.stopped):
+        raise ThreadError('需要活动的顶层 Pirten 对话')
+    links = home / 'magpie-turn-guard' / 'dialogs'
+    links.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if (links / caller).exists():
+        raise ThreadError('独立对话不能递归分工')
+    target = None
+    if resume:
+        link = links / resume
+        if link.is_symlink() or not link.is_file() or link.stat().st_size > 128 or json.loads(link.read_text()) != caller:
+            raise ThreadError('只能追问本对话发起的独立任务')
+        _, target, _ = inspect_child_thread(sessions, project, resume)
+        if (not target or not target.complete or target.tree_id != resume or target.session_id != resume
+                or target.active or target.pending or not target.succeeded or target.confirmed
+                or target.model != source.model or target.transport != source.transport):
+            raise ThreadError('目标对话未就绪或路由不同')
+
+    def validate():
+        return (project in trusted_projects(home) and (project / '.git').exists() and not (links / caller).exists()
+                and (source.transport != 'openai' or desktop_gateway(home))
+                and (not target or unchanged(target)))
+
+    def remember(tid):
+        if not resume:
+            write_json_atomic(links / tid, caller)
+
+    return start_turn(binary, source, prompt, validate, show=show, resume=resume, on_thread=remember)
+
+
+def read_checked(path):
+    try:
+        return read_handoff(path)
+    except (OSError, UnicodeError):
+        return None, ''
+
+
+def thread_plan(session, recent, since):
+    """Bind the file, consent and terminal event to one real top-level thread."""
+    if (not session.complete or not session.model or session.mixed or session.failed or session.stopped
+            or not (session.confirmed or session.limited) or not session.finished or session.finished < since):
+        return None
+    if session.malformed or not valid_thread_id(session.session_id) or session.session_id != session.tree_id:
+        return 11
+    if session.limited and time.time() - max(session.finished, session.last_activity) < 5:
+        return None
+    if session.pending:
+        return 10
+    others = [s for s in recent if s is not session and (s.started >= session.started
+              or s.finished >= session.started or (s.active and s.last_activity >= session.started))]
+    if any(s.tree_id and s.tree_id == session.tree_id for s in others):
+        return 12
+    if not session.scoped and others:
+        return 12
+    if session.confirmed or session.checkpoint_at:
+        path = session.project / (session.own_file if session.scoped else 'HANDOFF.md')
+        checked, document = read_checked(path)
+        if not checked or checked[0] < since or not session.candidate(checked[0], native=True):
+            return 11
+        prompt = handoff_prompt(document, session.reply_iteration).replace('HANDOFF.md', path.name)
+        return prompt, path, checked
+    # A hard cap alone never authorizes forwarding a private or ambiguous task.
+    status, prompt = session.recovery()
+    if not prompt:
+        return status
+    return prompt, None, None
+
+
+def watch_threads(project, home, binary, show, managed, since, state_path, history, disconnected):
+    """The project lock owns the journal. Only the I/O for unrelated conversations runs concurrently."""
+    sessions = home / 'sessions'
+    cache, running, seen = {}, {}, set()
+    reported = None
+    for digest, status in list(history.items()):
+        if status in ('starting', 'retrying'):
+            record_status(state_path, history, digest, 'uncertain')
+            print('上次交接已中断，结果待核对。', flush=True)
+    print('已开始监听 Pirten 交接。' if managed else '等待 Pirten 独立对话交接。', flush=True)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        while not disconnected(1):
+            for digest, future in list(running.items()):
+                if not future.done():
+                    continue
+                del running[digest]
+                try:
+                    tid, _ = future.result()
+                except (ThreadError, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+                    record_status(state_path, history, digest, 'stopped')
+                    print('PIRTEN_RESULT 18', flush=True)
+                    if not managed:
+                        raise SystemExit('本次续接未确认完成，请核对 Codex 对话。')
+                else:
+                    record_status(state_path, history, digest, 'completed')
+                    if show:
+                        show_thread(tid)
+                    print('续跑结束，继续等待新交接。', flush=True)
+                    if not managed:
+                        return
+            now = time.time()
+            recent = changed_sessions(sessions, project, cache, max(now - MAX_RETRY_WINDOW, min(since, now - 3600)))
+            for session in sorted((s for s in recent if s.complete and s.model and s.metrics_at),
+                                  key=lambda s: s.metrics_at):
+                if session.metrics_at > (reported or 0):
+                    progress(session)
+                    reported = session.metrics_at
+            for session in recent:
+                if len(running) >= (4 if managed else 1):
+                    break
+                if not session.confirmed and not session.limited:
+                    continue
+                digest = recovery_id(session)
+                if digest in seen or history.get(digest) not in (None, 'waiting_tools'):
+                    seen.add(digest)
+                    continue
+                cutoff = now - MAX_RETRY_WINDOW if history.get(digest) == 'waiting_tools' else since
+                plan = thread_plan(session, recent, cutoff)
+                if plan is None:
+                    continue
+                if isinstance(plan, int):
+                    status = 'waiting_tools' if plan == 10 and now - session.finished < MAX_RETRY_WINDOW else 'uncertain'
+                    if history.get(digest) != status:
+                        record_status(state_path, history, digest, status)
+                        print('PIRTEN_RESULT', plan if status == 'waiting_tools' else max(11, plan), flush=True)
+                    continue
+                prompt, target, stamp = plan
+                # Recheck the exact bytes and rollout after initialization, before sending the first turn.
+                def validate(source=session, path=target, checked=stamp, identity=digest):
+                    return (not disconnected(0) and unchanged(source) and recovery_id(source) == identity
+                            and project.resolve() == project and (project / '.git').exists()
+                            and (source.transport != 'openai' or desktop_gateway(home))
+                            and (not path or read_checked(path)[0] == checked))
+
+                if not validate():
+                    continue
+                record_status(state_path, history, digest, 'starting')
+                seen.add(digest)
+                print('正在创建新的 Pirten 独立对话。', flush=True)
+                running[digest] = pool.submit(start_turn, binary, session, prompt, validate, show,
+                                              on_thread=lambda tid: print('新会话', tid, flush=True))
+                if len(running) > 1:
+                    print('PIRTEN_RESULT 17', flush=True)
+
+
+def watch(project, home, binary, managed=False, desktop=False, show=False, watch_since_ms=None,
+          stop_on_failure=False):
     wait = watch_stdin() if managed else time.sleep
 
     def disconnected(timeout):
@@ -2025,19 +2359,14 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
         if managed:
             if disconnected(0):
                 return
-            bash = shutil.which('bash')
-            if bash:
-                env = {**os.environ, "MAGPIE_PIRTEN_PROJECT_ONLY": "1",
-                       "MAGPIE_PIRTEN_PYTHON": Path(sys.executable).as_posix(), "PYTHONIOENCODING": "utf-8"}
-                script = Path(__file__).with_name("ctl.sh").as_posix()
-                try:
-                    subprocess.run([bash, script, "pirten-handoff", "--project", str(project)],
-                                   env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
-                except (OSError, subprocess.CalledProcessError):
-                    print("项目交接规则配置失败，请检查 Bash、Python 和项目写入权限。", flush=True)
-                    sys.exit(1)
-            else:
-                print('未找到 bash，跳过写入项目交接规则；请手动为项目配置 Pirten 交接规则。', flush=True)
+            env = {**os.environ, 'MAGPIE_PIRTEN_PROJECT_ONLY': '1', 'CODEX_HOME': str(home),
+                   'MAGPIE_PIRTEN_NATIVE': '1' if stop_on_failure and not desktop else '0'}
+            try:
+                subprocess.run([sys.executable, '-I', '-B', str(Path(__file__).with_name('pirten-rules.py')),
+                                '--project', str(project)], env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, check=True)
+            except (OSError, subprocess.CalledProcessError):
+                raise SystemExit('项目交接规则配置失败，请检查 Python 和项目写入权限。')
         target = project / 'HANDOFF.md'
         since = time.time()
         if managed and watch_since_ms is not None:
@@ -2050,6 +2379,11 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
             except (OSError, UnicodeError):
                 previous = None
         cache = {}
+        if stop_on_failure and not desktop:
+            if pending_retry:
+                record_status(state_path, history, pending_retry['digest'], 'stopped')
+                clear_retry(retry_path)
+            return watch_threads(project, home, binary, show, managed, since, state_path, history, disconnected)
         recovered = None
         had_starting = 'starting' in history.values()
         if had_starting:
@@ -2216,15 +2550,19 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, watch
 
 if __name__ == "__main__":
     use_utf8_stdio()
-    parser = argparse.ArgumentParser(description="一次性监听 Pirten 交接并新建 Codex CLI 会话")
+    parser = argparse.ArgumentParser(description="一次性监听 Pirten 交接并新建独立 Codex 对话")
     parser.add_argument("project", nargs="?", default=".")
     parser.add_argument("--prompt-project", action="store_true")
     parser.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--legacy-cli", action="store_true", help="使用旧版后台 CLI 与 429 退避重试")
+    dialog = parser.add_mutually_exclusive_group()
+    dialog.add_argument('--new-thread', action='store_true', help='按用户授权，从标准输入创建同项目独立任务')
+    dialog.add_argument('--message', metavar='ID', help='从标准输入追问本对话已创建的独立任务')
     parser.add_argument("--discover", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--watch-since-ms", type=int, help=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--desktop", action="store_true", help="在 macOS 打开 Codex 新对话草稿，确认后发送")
-    mode.add_argument("--show-thread", action="store_true", help="自动续跑并在 macOS 打开同一会话")
+    mode.add_argument("--desktop", action="store_true", help="在 macOS 或 Windows 打开 Codex 新对话草稿，确认后发送")
+    mode.add_argument("--show-thread", action="store_true", help="自动续跑并在 macOS 或 Windows 打开同一对话")
     args = parser.parse_args()
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     if args.discover:
@@ -2235,12 +2573,22 @@ if __name__ == "__main__":
     if not directory or not project.is_dir():
         parser.error("项目目录无效")
     binary = shutil.which("codex")
-    if (args.desktop or args.show_thread) and sys.platform != "darwin":
-        print("桌面交接需要 macOS。")
+    if (args.desktop or args.show_thread) and sys.platform not in ("darwin", "win32"):
+        print("桌面交接需要 macOS 或 Windows。")
         sys.exit(1)
     if not binary and not args.desktop:
         parser.error("请先安装 Codex CLI 并加入 PATH")
+    if args.new_thread or args.message is not None:
+        if args.managed or args.legacy_cli or args.desktop or args.prompt_project:
+            parser.error('对话命令不能与监听或草稿选项合用')
+        try:
+            tid, result = converse(binary, home, project, sys.stdin.read().strip(), args.message, args.show_thread)
+        except (ThreadError, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            sys.exit('对话未确认完成，请核对项目、授权及 Codex 历史，勿重复派发。')
+        print(json.dumps({'threadId': tid, 'result': result}, ensure_ascii=False))
+        sys.exit(0)
     try:
-        watch(project, home, binary, args.managed, args.desktop, args.show_thread, args.watch_since_ms)
+        watch(project, home, binary, args.managed, args.desktop, args.show_thread, args.watch_since_ms,
+              args.show_thread or not args.legacy_cli)
     except KeyboardInterrupt:
         sys.exit(130)

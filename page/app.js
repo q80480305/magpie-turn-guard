@@ -7,6 +7,7 @@ const DEFAULTS = {
   pirtenAutoEnabled: false,
   pirtenDesktop: false,
   pirtenDesktopAuto: false,
+  pirtenStopOnFailure: true,
   tokenProviders: ["openminds"],
   mode: "checkpoint",
   maxTurns: 85,
@@ -337,6 +338,8 @@ function listenerAvailable() {
 
 function syncAutoUI() {
   const toggle = document.getElementById("pirten-auto")
+  const background = document.getElementById("pirten-stop-on-failure")
+  if (background) background.disabled = document.getElementById("pirten-desktop").checked
   const active = listenerAvailable()
   toggle.disabled = !toggle.checked && !active
   document.getElementById("pirten-auto-status").textContent = active
@@ -372,6 +375,7 @@ function fillForm(raw) {
   const desktopAuto = document.getElementById("pirten-desktop-auto")
   desktopAuto.disabled = o.pirtenDesktop !== true
   desktopAuto.checked = !desktopAuto.disabled && o.pirtenDesktopAuto === true
+  document.getElementById("pirten-stop-on-failure").checked = o.pirtenStopOnFailure !== false
   document.getElementById("pirten-redaction-toggle").checked = o.pirtenRedactionEnabled !== false
   document.getElementById("pirten-output-limit-toggle").checked = o.pirtenOutputLimitEnabled !== false
   document.getElementById("rotate-cache-key").checked = o.rotateCacheKey !== false
@@ -419,6 +423,7 @@ function collectForm() {
     pirtenAutoEnabled: document.getElementById("pirten-auto").checked,
     pirtenDesktop: document.getElementById("pirten-desktop").checked,
     pirtenDesktopAuto: document.getElementById("pirten-desktop-auto").checked,
+    pirtenStopOnFailure: document.getElementById("pirten-stop-on-failure").checked,
     mode,
     maxTurns,
     keepRecentTurns,
@@ -715,8 +720,9 @@ function renderHealth() {
     "已到限，正在应急续接", "已到限，正在等待工具返回，收到结果后自动核对续接", "已到限，任务范围需人工确认",
     "存在多个会话或已有新任务，请核对进度", "已到限，草稿模式请手动核对任务",
     "触发 429 限流，正在退避自动重试", "持续 429 限流超限，已停止自动重试，请稍后核对",
-    "上次续接有工具未返回，请核对原会话"]
-  field("resume").dataset.review = String([4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].includes(read("result")))
+    "上次续接有工具未返回，请核对原会话", "独立对话协作中",
+    "本次续接失败，已停止自动重试"]
+  field("resume").dataset.review = String([4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18].includes(read("result")))
   field("result").textContent = (results[read("result")] || results[0]) +
     (read("resultTime") > 0 ? " · " + new Date(read("resultTime")).toLocaleTimeString() : "")
 }
@@ -871,9 +877,11 @@ async function init() {
     const desktopAuto = document.getElementById("pirten-desktop-auto")
     desktopAuto.disabled = !event.target.checked
     if (desktopAuto.disabled) desktopAuto.checked = false
+    syncAutoUI()
     scheduleSave({ immediate: true })
   })
   document.getElementById("pirten-desktop-auto").addEventListener("change", () => scheduleSave({ immediate: true }))
+  document.getElementById("pirten-stop-on-failure").addEventListener("change", () => scheduleSave({ immediate: true }))
   document.getElementById("pirten-auto").addEventListener("change", () => {
     scheduleSave({ immediate: true })
   })

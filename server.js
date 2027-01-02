@@ -48,13 +48,15 @@ function watcherMessage(entry, line) {
     listenerStatus()
     return
   }
-  if (/^PIRTEN_RESULT (9|1[0-6])$/.test(line)) {
+  if (/^PIRTEN_RESULT (9|1[0-8])$/.test(line)) {
     const code = Number(line.split(' ')[1])
     const notice = code === 9 ? 'Pirten 已达会话上限，正在应急续接'
       : code === 10 ? '已到限，正在等待工具返回，收到结果后自动核对续接'
       : code === 14 ? 'Pirten 触发 429 限流，正在退避自动重试'
       : code === 15 ? 'Pirten 持续 429 限流未恢复，已停止自动重试'
       : code === 16 ? '上次 Pirten 续接有工具未返回，请核对原会话'
+      : code === 17 ? '独立对话协作中'
+      : code === 18 ? '本次续接失败，已停止自动重试'
       : 'Pirten 已达会话上限，请在会话健康面板核对原因'
     console.log(entry.label, notice)
     listenerStatus(code)
@@ -106,14 +108,14 @@ function discoveryMessage(entry, line) {
     if (key !== discovery && !selected.has(key)) stopWorker(key)
   }
   for (const [project, since] of selected) {
-    if (!workers.has(project)) addWorker(project, entry.desktop, since)
+    if (!workers.has(project)) addWorker(project, entry.desktop, since, entry.stopOnFailure)
   }
   listenerStatus()
 }
 
-function addWorker(project, desktop, since) {
+function addWorker(project, desktop, since, stopOnFailure) {
   const label = project === discovery ? '[magpie-turn-guard] 项目识别' : '[magpie-turn-guard] Pirten'
-  const entry = { label, desktop, since, ready: false, failures: 0 }
+  const entry = { label, desktop, since, stopOnFailure, ready: false, failures: 0 }
   workers.set(project, entry)
   startWatcher(project, entry)
 }
@@ -126,6 +128,7 @@ function startWatcher(project, entry) {
   if (project === discovery) args.push('--discover')
   else {
     args.push('--managed')
+    if (!entry.stopOnFailure && !entry.desktop) args.push('--legacy-cli')
     if (entry.desktop) args.push(entry.desktop)
     args.push(project)
   }
@@ -179,12 +182,14 @@ export default async function turnGuard(input, options = {}) {
     options.pirtenGuardEnabled !== false && Array.isArray(options.providers) &&
     options.providers.some(id => typeof id === 'string' && ['pirten', '*'].includes(id.trim().toLowerCase()))
   const desktop = options?.pirtenDesktop !== true ? null : options.pirtenDesktopAuto === true ? '--show-thread' : '--desktop'
-  if (enabled && workers.get(discovery)?.desktop === desktop) return {}
+  const stopOnFailure = options.pirtenStopOnFailure !== false
+  const current = workers.get(discovery)
+  if (enabled && current?.desktop === desktop && current.stopOnFailure === stopOnFailure) return {}
   for (const key of workers.keys()) stopWorker(key)
   clearInterval(heartbeat)
   lastResult = resultTime = 0
   if (enabled) {
-    addWorker(discovery, desktop, Date.now())
+    addWorker(discovery, desktop, Date.now(), stopOnFailure)
     heartbeat = setInterval(listenerStatus, 30000)
     heartbeat.unref()
   }
