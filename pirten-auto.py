@@ -2105,6 +2105,9 @@ def start_turn(binary, session, prompt, validate, show=False, resume=None, on_th
                 if not valid_thread_id(resume):
                     raise ThreadError('无效对话')
                 params['threadId'] = resume
+            if sys.platform == 'win32':
+                # Without a configured Windows sandbox, Codex may downgrade workspace-write.
+                params['config'] = {'windows.sandbox': 'unelevated'}
             if not validate():
                 raise ThreadError('交接条件已变化')
             send('thread/resume' if resume else 'thread/start', params, 2)
@@ -2114,12 +2117,18 @@ def start_turn(binary, session, prompt, validate, show=False, resume=None, on_th
             if (not valid_thread_id(tid) or thread.get('sessionId') != tid or tid == session.session_id
                     or (resume and tid != resume) or thread.get('forkedFromId') or thread.get('parentThreadId')
                     or thread.get('source') not in ('vscode', 'appServer', 'cli') or thread.get('ephemeral')
-                    or (not resume and thread.get('turns')) or not same_project(thread.get('cwd'), session.project)
-                    or result.get('model') != session.model or result.get('modelProvider') != session.transport
-                    or result.get('sandbox', {}).get('type') != 'workspaceWrite'
-                    or result.get('approvalPolicy') != 'on-request' or result.get('approvalsReviewer') != 'user'
-                    or not validate()):
-                raise ThreadError('无法确认独立对话、权限、模型或项目')
+                    or (not resume and thread.get('turns'))):
+                raise ThreadError('无法确认独立对话')
+            if not same_project(thread.get('cwd'), session.project):
+                raise ThreadError('对话项目不匹配')
+            if result.get('model') != session.model or result.get('modelProvider') != session.transport:
+                raise ThreadError('对话模型或供应商不匹配')
+            if result.get('sandbox', {}).get('type') != 'workspaceWrite':
+                raise ThreadError('Codex 未启用工作区写入沙箱')
+            if result.get('approvalPolicy') != 'on-request' or result.get('approvalsReviewer') != 'user':
+                raise ThreadError('Codex 未启用用户审批')
+            if not validate():
+                raise ThreadError('交接条件已变化')
             if on_thread:
                 on_thread(tid)
             turn = {'threadId': tid, 'input': [{'type': 'text', 'text': prompt}]}
