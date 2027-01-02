@@ -49,9 +49,12 @@ def timestamp(record):
 
 
 def route(provider, model):
-    if not isinstance(model, str) or not re.fullmatch(r"(?:pirten/)?[A-Za-z0-9_.-]+", model):
+    # "priten/" is a common misspelling of the Pirten supplier prefix in
+    # Magpie; accept it so existing sessions keep being guarded.
+    if not isinstance(model, str) or not re.fullmatch(r"(?:pirten/|priten/)?[A-Za-z0-9_.-]+", model):
         return False
-    return provider == "pirten" or (provider == "magpie" and model.startswith("pirten/"))
+    return provider == "pirten" or (
+        provider == "magpie" and model.startswith(("pirten/", "priten/")))
 
 
 def confirms_handoff(message):
