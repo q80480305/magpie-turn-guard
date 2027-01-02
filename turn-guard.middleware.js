@@ -1197,6 +1197,8 @@ function redactPirtenBody(body, logEnabled) {
 
 // Pirten's read-only estimate is calibrated separately from folding budgets.
 const PIRTEN_ASCII_CHARS_PER_TOKEN = 4
+const PIRTEN_GPT = { turns: 100, calls: 100, tokens: 250000 }
+const PIRTEN_GEMINI = { turns: 140, calls: 140, tokens: 1000000 }
 
 function estimatePirtenTokens(value) {
   if (typeof value === "string") return estimateTextTokens(value, PIRTEN_ASCII_CHARS_PER_TOKEN)
@@ -1219,7 +1221,7 @@ function pirtenMetrics(body, model) {
   return {
     turns: segmentResponsesInput(body.input).turns.length,
     tokens: estimatePirtenTokens(body),
-    limit: /(?:^|\/)gemini(?:[._-]|$)/i.test(model) ? 1000000 : 400000,
+    limit: /(?:^|\/)gemini(?:[._-]|$)/i.test(model) ? PIRTEN_GEMINI.tokens : PIRTEN_GPT.tokens,
   }
 }
 
@@ -1241,10 +1243,9 @@ export function sessionMetrics(body, ctx) {
 }
 
 function pirtenHandoffLevel({ turns, tokens, limit }, calls) {
-  // Compare each counter with its own cap. GPT reaches 85% at 111 turns or 119 calls.
-  const turnLimit = limit === 1000000 ? 140 : 130
-  const countRatio = Math.max(turns / turnLimit, calls / 140)
-  const inputRatio = tokens / limit
+  const limits = limit === PIRTEN_GEMINI.tokens ? PIRTEN_GEMINI : PIRTEN_GPT
+  const countRatio = Math.max(turns / limits.turns, calls / limits.calls)
+  const inputRatio = tokens / limits.tokens
   if (countRatio >= 0.90 || inputRatio >= 0.88) return 3
   if (countRatio >= 0.85 || inputRatio >= 0.85) return 2
   if (inputRatio >= 0.64) return 1
@@ -1258,7 +1259,8 @@ export function logPirtenHandoffReminder(metrics, calls = 0) {
   // The request hook also sees retries. Report a crossing only if the turn/token log won't cover it.
   if (calls && level === pirtenHandoffLevel(metrics, calls - 1)) return
   const count = calls ? calls + " calls" : metrics.turns + " turns"
-  const usage = count + " / ~" + Math.round(metrics.tokens / 1000) + "K tokens"
+  // Match the panel's precision without rounding up across the 212.5K warning.
+  const usage = count + " / ~" + Math.floor(metrics.tokens / 100) / 10 + "K tokens"
   if (level === 3) {
     console.log("[magpie-turn-guard] pirten CRITICAL: " + usage + " — nearing the session limit, finish HANDOFF.md now (https://free.pirten.com/handoff)")
   } else if (level === 2) {

@@ -791,8 +791,8 @@ def notify(level):
 
 def progress(session):
     gemini = re.search(r'(?:^|/)gemini(?:[._-]|$)', session.model or '', re.I)
-    turn_limit, input_limit = (140, 1000000) if gemini else (130, 400000)
-    count_ratio = max(session.assistant_turns / turn_limit, session.calls / 140)
+    turn_limit, call_limit, input_limit = (140, 140, 1000000) if gemini else (100, 100, 250000)
+    count_ratio = max(session.assistant_turns / turn_limit, session.calls / call_limit)
     input_ratio = session.tokens / input_limit
     if count_ratio >= 0.90 or input_ratio >= 0.88:
         level = 3

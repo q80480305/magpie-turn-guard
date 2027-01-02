@@ -632,11 +632,11 @@ async function copyTextWithFeedback(text, okLabel, statusId = "pirten-copy-statu
   }, 3000)
 }
 
-const GPT_LIMITS = { turns: 130, calls: 140, tokens: 400000 }
+const GPT_LIMITS = { turns: 100, calls: 100, tokens: 250000 }
 const GEMINI_LIMITS = { turns: 140, calls: 140, tokens: 1000000 }
 
 function healthLimits(inputLimit) {
-  // Older GPT snapshots may report 250K or omit the limit.
+  // Old GPT snapshots may report the experimental 400K or omit the limit.
   return inputLimit === GEMINI_LIMITS.tokens ? GEMINI_LIMITS : GPT_LIMITS
 }
 
@@ -676,22 +676,23 @@ function renderHealth() {
   const limits = healthLimits(read("limit"))
   const calls = read("calls")
   const fresh = Date.now() - read("heartbeat") < 75000
-  const local = fresh && listenerEnabled() && read("recorded") > 0 && read("counted") >= 0
+  const localCalls = read("counted")
+  const local = fresh && listenerEnabled() && read("recorded") > 0 && localCalls >= 0
   const localTurns = read("assistantTurns")
   const localLimits = healthLimits(read("inputLimit"))
   const localTokens = read("inputTokens")
-  const localLevel = local ? healthLevel(localTurns, localTokens, read("counted"), localLimits.tokens) : 0
-  const level = Math.max(healthLevel(turns, tokens, calls, limits.tokens), localLevel)
+  const localLevel = local ? healthLevel(localTurns, localTokens, localCalls, localLimits.tokens) : 0
+  const available = observed > 0 && turns >= 0 && tokens >= 0
+  const level = Math.max(available ? healthLevel(turns, tokens, calls, limits.tokens) : 0, localLevel)
   field("local").hidden = !local
   if (local) {
     const turnText = localTurns >= 0 ? "约 " + localTurns + " / " + localLimits.turns + " 轮 · " : ""
     const inputText = localTokens > 0 ? "输入 " + tokenUsage(localTokens, localLimits.tokens) + " · " : ""
     const outstanding = read("outstanding")
     const toolText = outstanding >= 0 ? "待返回工具 " + outstanding + " 个 · " : ""
-    field("local").textContent = "最近 Codex 会话 · " + turnText + read("counted") +
+    field("local").textContent = "最近 Codex 会话 · " + turnText + localCalls +
       " 次用量事件 · " + inputText + toolText + new Date(read("recorded")).toLocaleTimeString()
   }
-  const available = observed > 0 && turns >= 0 && tokens >= 0
   field("heading").closest("section").dataset.level = level
   field("time").textContent = available ? "最近请求 · " + new Date(observed).toLocaleString() : "等待本机请求"
   field("turns").textContent = available ? turns + " / " + limits.turns + " 轮" : "—"
@@ -703,7 +704,11 @@ function renderHealth() {
   healthMeter("token-meter", tokens, limits.tokens, "输入估算", " tokens")
   const advice = ["正常 · 网关计数从宿主启动时开始，Codex 计数来自本地会话记录。", "提前提醒 · 请整理目标、进度和验证结果。",
     "交接预警 · 请写好 HANDOFF.md，核对待返回工具后再续接。", "接近上限 · 请尽快保存进度，核对已有会话后交接。"]
-  field("advice").textContent = available || local ? advice[level] : "显示最近一次显式 Pirten Responses 请求。暂无数据时可查看 Magpie 日志。"
+  const atLimit = (available && (turns >= limits.turns || calls >= limits.calls || tokens >= limits.tokens)) ||
+    (local && (localTurns >= localLimits.turns || localCalls >= localLimits.calls || localTokens >= localLimits.tokens))
+  field("advice").textContent = atLimit
+    ? "本地估算已达上限 · 请核对工具结果和已有交接，确认没有自动续跑后再到新会话继续。"
+    : available || local ? advice[level] : "显示最近一次显式 Pirten Responses 请求。暂无数据时可查看 Magpie 日志。"
   field("listener").textContent = !listenerEnabled() ? "监听未启用" : !fresh ? "等待监听心跳"
     : read("discovery") === 2 ? "无法读取 Codex 项目信任配置，正在重试"
     : read("discovery") === 3 ? "Python 缺少 TOML 支持，请检查 Python 环境"

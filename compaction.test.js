@@ -280,24 +280,24 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
       protocol: "responses",
       options: { providers: ["pirten"], pirtenGuardEnabled: true, pirtenOutputLimitEnabled: false, logCompactions: true, maxBodyKiB: 0 },
     }
-    assert.equal(onProvider({ input: history(110) }, logCtx), undefined)
+    assert.equal(onProvider({ input: history(84) }, logCtx), undefined)
     assert.equal(logged.length, 0)
 
     const handoffBody = {
       prompt_cache_key: "pirten-stay-same",
       client_metadata: { session_id: "pirten-stay-same" },
-      input: [...history(111), { role: "user", content: "PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG" }],
+      input: [...history(85), { role: "user", content: "PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG" }],
     }
     const snapshot = structuredClone(handoffBody)
     assert.equal(onProvider(handoffBody, logCtx), undefined)
     assert.deepEqual(handoffBody, snapshot)
     assert.equal(logged.length, 1)
-    assert.match(logged[0], /\[magpie-turn-guard\] pirten handoff point: 111 turns/)
+    assert.match(logged[0], /\[magpie-turn-guard\] pirten handoff point: 85 turns/)
     assert.ok(!logged[0].includes("PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG"))
 
-    assert.equal(onProvider({ input: history(117) }, logCtx), undefined)
+    assert.equal(onProvider({ input: history(90) }, logCtx), undefined)
     assert.equal(logged.length, 2)
-    assert.match(logged[1], /\[magpie-turn-guard\] pirten CRITICAL: 117 turns/)
+    assert.match(logged[1], /\[magpie-turn-guard\] pirten CRITICAL: 90 turns/)
 
     // Reasoning encrypted_content is excluded even when larger than the input cap.
     const encryptedBody = {
@@ -314,20 +314,20 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     const largeTextBody = {
       model: "pirten/demo",
       input: [
-        { role: "user", content: "x".repeat(1360000) },
+        { role: "user", content: "x".repeat(850000) },
         { role: "assistant", content: "ok" },
       ],
     }
     assert.equal(onProvider(largeTextBody, logCtx), undefined)
     assert.equal(logged.length, 3)
     assert.match(logged[2], /\[magpie-turn-guard\] pirten handoff point: 1 turns/)
-    assert.match(logged[2], /~340K tokens/)
-    assert.equal(Math.round(sessionMetrics(largeTextBody, logCtx).tokens / 1000), 340)
+    assert.match(logged[2], /~212\.5K tokens/)
+    assert.equal(Math.floor(sessionMetrics(largeTextBody, logCtx).tokens / 100) / 10, 212.5)
 
     // 88% of GPT's input limit triggers the urgent reminder.
     const criticalTextBody = {
       input: [
-        { role: "user", content: "x".repeat(1408000) },
+        { role: "user", content: "x".repeat(880000) },
         { role: "assistant", content: "ok" },
       ],
     }
@@ -338,7 +338,7 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     // Non-ASCII text still counts about one token per character.
     const cjkBody = {
       input: [
-        { role: "user", content: "\u4e2d".repeat(340000) },
+        { role: "user", content: "\u4e2d".repeat(212500) },
         { role: "assistant", content: "ok" },
       ],
     }
@@ -392,7 +392,7 @@ test('Pirten applies each model’s input and turn limits at the exact threshold
   t.mock.method(console, 'log', message => logs.push(message))
   const context = { ...ctx, options: { ...ctx.options, logCompactions: true, pirtenOutputLimitEnabled: false, maxBodyKiB: 0 } }
   for (const [model, limit, prepare, handoff, urgent, turns, urgentTurns] of [
-    ['pirten/gpt-5', 400000, 256000, 340000, 352000, 111, 117],
+    ['pirten/gpt-5', 250000, 160000, 212500, 220000, 85, 90],
     ['pirten/Gemini-3-pro', 1000000, 640000, 850000, 880000, 119, 126],
   ]) {
     const request = { model, input: [{ role: 'user', content: '' }] }
@@ -430,8 +430,8 @@ test('structured errors produce one safe hint and never replay or rewrite output
   const logs = []
   t.mock.method(console, 'log', message => logs.push(message))
   const context = { ...ctx, state: {}, options: { ...ctx.options, logCompactions: true } }
-  onProvider({ input: history(111) }, context)
-  assert.match(logs.pop(), /handoff point: 111 turns/)
+  onProvider({ input: history(85) }, context)
+  assert.match(logs.pop(), /handoff point: 85 turns/)
   const error = { code: 'invalid_vault_reference', message: 'private' }
   assert.equal(onEvent({ type: 'response.output_text.delta', delta: error.message }, context), undefined)
   assert.equal(onEvent({ type: 'response.failed', response: { error } }, context), undefined)
