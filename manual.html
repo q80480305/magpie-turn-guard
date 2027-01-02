@@ -395,7 +395,7 @@ magpie plugin add ./magpie-turn-guard</code></pre>
           <li><strong>按 token 压缩</strong> 适合 OpenMinds 等限制上下文大小的供应商，仅处理 Responses 请求，其他协议原样通过。</li>
           <li><strong>按轮数压缩</strong> 适合限制单会话模型回复轮数的供应商。可以调整触发轮数、处理模式和保留轮数。</li>
           <li><strong>会话健康</strong> 每 5 秒读取本机最近一次显式 Pirten 请求快照。网关观察请求数随宿主重载清零，监听器从近期 Codex 会话重建用量事件计数，缺少会话标识时显示「—」。达到 70 轮或 160K 时开始提醒。若交接结果待核对，请先确认已有会话的进度，再使用手动续接按钮。</li>
-          <li><strong>Pirten 合规保护</strong>：支持 <code>pirten</code> 和显式配置的别名。自 <code>v1.3.12</code> 起已彻底移除旧版按调用轮换、历史折叠、提醒注入与 <code>sync-headers</code>；对 <code>pirten</code> 仅保留 <code>compaction</code> 原样透传、敏感凭据与误复制 <code>pirten_ref:</code> 脱敏（保留 Magpie 原生占位符与长整型数字）、可选的 65,535 最大输出设置，以及 105 轮 / 190K tokens（及 111 轮 / 212K tokens 临近上限，即上限 85%）只读日志预警（95 轮 / 170K 先提示整理，中间件不写本地文件）。手动配置时可运行 <code>./ctl.sh pirten-handoff --fix-config</code> 安装官方规则，由客户端助手按 <code>https://free.pirten.com/handoff</code> 在约 105 轮写入 <code>HANDOFF.md</code> 并提示新开会话。OpenMinds 及其他供应商不受影响。</li>
+          <li><strong>Pirten 合规保护</strong>：支持 <code>pirten</code> 和显式配置的别名。自 <code>v1.3.12</code> 起已彻底移除旧版按调用轮换、历史折叠、提醒注入与 <code>sync-headers</code>；对 <code>pirten</code> 仅保留 <code>compaction</code> 原样透传、敏感凭据与误复制 <code>pirten_ref:</code> 脱敏（保留 Magpie 原生占位符与长整型数字）、可选的 65,535 最大输出设置，以及 105 轮 / 304K tokens（及 111 轮 / 340K tokens 临近上限，即上限 85%）只读日志预警（95 轮 / 272K 先提示整理，中间件不写本地文件）。手动配置时可运行 <code>./ctl.sh pirten-handoff --fix-config</code> 安装官方规则，由客户端助手按 <code>https://free.pirten.com/handoff</code> 在约 105 轮写入 <code>HANDOFF.md</code> 并提示新开会话。OpenMinds 及其他供应商不受影响。</li>
           <li><strong>原生插件开关：</strong>打开 Magpie <strong>设置 › 插件 › 已安装</strong>，找到 <code>magpie-turn-guard</code>（旧版安装显示为原路径/仓库名），可直接拨动开关随时启用/停用，或点击移除按钮卸载。</li>
         </ul>
       </section>
@@ -586,7 +586,7 @@ git push -u origin main</code></pre>
         <p>不会。插件仅在请求发往上游供应商前压缩内存副本中的早期上下文，保留 Codex 本地聊天记录、代码变更记录与会话文件。</p>
 
         <h3>Q4：升级到 v1.3.12 后，Pirten 还需要同步 HTTP 会话轮换请求头吗？</h3>
-        <p>不需要。Pirten 管理员不建议篡改会话标识或自动折叠历史，<code>v1.3.12</code> 已彻底移除会话轮换与 <code>sync-headers</code>。若此前在旧版本执行过 <code>./ctl.sh sync-headers</code>，执行一次 <code>./ctl.sh clear-headers</code> 清理旧模板头即可；接近 105~111 轮或 190K~212K tokens 时，请按官方 <code>HANDOFF.md</code>（<code>https://free.pirten.com/handoff</code>）开新会话继续。</p>
+        <p>不需要。Pirten 管理员不建议篡改会话标识或自动折叠历史，<code>v1.3.12</code> 已彻底移除会话轮换与 <code>sync-headers</code>。若此前在旧版本执行过 <code>./ctl.sh sync-headers</code>，执行一次 <code>./ctl.sh clear-headers</code> 清理旧模板头即可；接近 105~111 轮或 304K~340K tokens 时，请按官方 <code>HANDOFF.md</code>（<code>https://free.pirten.com/handoff</code>）开新会话继续。</p>
 
         <h3>Q5：本地更新了插件代码，为什么 Magpie 桌面端「百轮守护」界面没看到变化？</h3>
         <p>Magpie 后端会立即热加载磁盘上的中间件逻辑，但桌面端对已打开过的插件页会缓存 <code>&lt;iframe&gt;</code>（离开页面 10 分钟后才会卸载）。只需在 <strong>扩展 › 插件</strong> 将「百轮守护」先关再开（约 2 秒且不断网关），即可立刻刷新看到标题旁的 <code>v1.5.4</code> 徽章与最新界面。</p>

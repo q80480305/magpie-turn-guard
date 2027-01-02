@@ -591,10 +591,10 @@ async function copyTextWithFeedback(text, okLabel, statusId = "pirten-copy-statu
 
 function healthLevel(turns, tokens, calls) {
   const count = Math.max(turns, calls)
-  // Pirten 最新守则三档：95/170K 整理、105/190K 写 HANDOFF、111/212K 临界（上限 85% 交接点）
-  if (count >= 111 || tokens >= 212000) return 3
-  if (count >= 105 || tokens >= 190000) return 2
-  if (count >= 95 || tokens >= 170000) return 1
+  // Pirten 最新守则三档：95/272K 整理、105/304K 写 HANDOFF、111/340K 临界（上限 85% 交接点）
+  if (count >= 111 || tokens >= 340000) return 3
+  if (count >= 105 || tokens >= 304000) return 2
+  if (count >= 95 || tokens >= 272000) return 1
   return 0
 }
 
@@ -622,7 +622,7 @@ function renderHealth() {
   field("heading").closest("section").dataset.level = level
   field("time").textContent = available ? "最近请求 · " + new Date(observed).toLocaleString() : "等待本机请求"
   field("turns").textContent = available ? turns + " 轮" : "—"
-  field("tokens").textContent = available ? (tokens / 1000).toFixed(1) + "K / 250K" : "—"
+  field("tokens").textContent = available ? (tokens / 1000).toFixed(1) + "K / 400K" : "—"
   field("calls").textContent = available && calls >= 0 ? calls : "—"
   field("pending").textContent = available && read("pending") >= 0 ? read("pending") : "—"
   document.getElementById("turn-meter").value = Math.max(turns, 0)

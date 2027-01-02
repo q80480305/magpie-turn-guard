@@ -785,8 +785,8 @@ def notify(level):
 
 def progress(session):
     level = sum(session.calls >= calls or session.tokens >= tokens for calls, tokens in
-                # 最新守则三档：95/170K 整理、105/190K 写 HANDOFF、111/212K 临界（上限 85% 交接点）
-                ((95, 170000), (105, 190000), (111, 212000)))
+                # 最新守则三档：95/272K 整理、105/304K 写 HANDOFF、111/340K 临界（上限 85% 交接点）
+                ((95, 272000), (105, 304000), (111, 340000)))
     if session.active and level > session.level:
         notify(level)
     session.level = max(level, session.level)

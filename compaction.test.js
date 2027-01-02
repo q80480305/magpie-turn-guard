@@ -205,7 +205,7 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
       protocol: "responses",
       options: { providers: ["pirten"], pirtenGuardEnabled: true, pirtenOutputLimitEnabled: false, logCompactions: true },
     }
-    // Below 95 turns and below 170K tokens -> no warning
+    // Below 95 turns and below 272K tokens -> no warning
     assert.equal(onProvider({ input: history(40) }, logCtx), undefined)
     assert.equal(logged.length, 0)
 
@@ -227,7 +227,7 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     assert.equal(logged.length, 2)
     assert.match(logged[1], /\[magpie-turn-guard\] pirten CRITICAL: 111 turns/)
 
-    // Reasoning encrypted_content should not false-trigger 190K token warning
+    // Reasoning encrypted_content should not false-trigger 304K token warning
     const encryptedBody = {
       input: [
         { role: "user", content: "hi" },
@@ -238,24 +238,24 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     assert.equal(onProvider(encryptedBody, logCtx), undefined)
     assert.equal(logged.length, 2)
 
-    // 760K ASCII characters should be estimated at ~190K tokens by both paths.
+    // 1216K ASCII characters should be estimated at ~304K tokens by both paths.
     const largeTextBody = {
       model: "pirten/demo",
       input: [
-        { role: "user", content: "x".repeat(760000) },
+        { role: "user", content: "x".repeat(1216000) },
         { role: "assistant", content: "ok" },
       ],
     }
     assert.equal(onProvider(largeTextBody, logCtx), undefined)
     assert.equal(logged.length, 3)
     assert.match(logged[2], /\[magpie-turn-guard\] pirten handoff point: 1 turns/)
-    assert.match(logged[2], /~190K tokens/)
-    assert.equal(Math.round(sessionMetrics(largeTextBody, logCtx).tokens / 1000), 190)
+    assert.match(logged[2], /~304K tokens/)
+    assert.equal(Math.round(sessionMetrics(largeTextBody, logCtx).tokens / 1000), 304)
 
-    // ~220K ASCII tokens -> CRITICAL (above the 212K / 85% point)
+    // ~352K ASCII tokens -> CRITICAL (above the 340K / 85% point)
     const criticalTextBody = {
       input: [
-        { role: "user", content: "x".repeat(880000) },
+        { role: "user", content: "x".repeat(1408000) },
         { role: "assistant", content: "ok" },
       ],
     }
@@ -266,7 +266,7 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     // Non-ASCII text still counts about one token per character.
     const cjkBody = {
       input: [
-        { role: "user", content: "\u4e2d".repeat(190000) },
+        { role: "user", content: "\u4e2d".repeat(304000) },
         { role: "assistant", content: "ok" },
       ],
     }

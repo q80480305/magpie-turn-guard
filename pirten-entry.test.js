@@ -200,7 +200,7 @@ test('health thresholds use the most urgent signal', () => {
   const source = readFileSync(new URL('./page/app.js', import.meta.url), 'utf8')
   const level = runInNewContext(source.replace(/\ninit\(\)\s*$/, '\nhealthLevel'))
   assert.equal(level(94, 169999, -1), 0)
-  for (const [turns, tokens, expected] of [[95, 170000, 1], [105, 190000, 2], [111, 212000, 3]]) {
+  for (const [turns, tokens, expected] of [[95, 272000, 1], [105, 304000, 2], [111, 340000, 3]]) {
     assert.equal(level(turns, 0, 0), expected)
     assert.equal(level(0, tokens, 0), expected)
     assert.equal(level(0, 0, turns), expected)

@@ -44,7 +44,7 @@
 
 自动续跑读取交接轮次的推理强度，通过 Codex CLI 的 `--effort` 继承；缺失时使用客户端默认值。桌面草稿不设置强度。
 
-**会话健康**　页面每 5 秒刷新最近一条已选中且带显式 Pirten 或别名前缀的 Responses 数组请求。模型轮次按连续模型消息分组，上下文为本地估算，待返回工具按调用 ID 统计。本机请求数包含预检前观察到的请求，依赖会话标识，缺失时显示「—」。计数保留最近 256 个会话，宿主重载后重置。启用监听的项目另行统计本地 Codex 用量事件，重载后从最近一小时内更新的会话重建，后续增量读取。两种计数独立显示。观察次数、模型轮次或上下文任一达到 95 / 170K、105 / 190K、111 / 212K 时，依次提示整理、交接、接近上限（111 轮为上限 85% 交接点）。服务端实际计费及限额以供应商为准。
+**会话健康**　页面每 5 秒刷新最近一条已选中且带显式 Pirten 或别名前缀的 Responses 数组请求。模型轮次按连续模型消息分组，上下文为本地估算，待返回工具按调用 ID 统计。本机请求数包含预检前观察到的请求，依赖会话标识，缺失时显示「—」。计数保留最近 256 个会话，宿主重载后重置。启用监听的项目另行统计本地 Codex 用量事件，重载后从最近一小时内更新的会话重建，后续增量读取。两种计数独立显示。观察次数、模型轮次或上下文任一达到 95 / 272K、105 / 304K、111 / 340K 时，依次提示整理、交接、接近上限（111 轮为上限 85% 交接点）。服务端实际计费及限额以供应商为准。
 
 监听器每 30 秒报告就绪数量，页面显示本次宿主运行期间最近的交接结果。新会话启动时清除该项目上一会话的本地计数。续跑过程中，监听器每隔约 2 秒读取新会话的用量和待返回工具数。若结果待核对，先检查已有 Codex 会话，再按需复制手动续接指令。插件在本机 page 目录原子更新 session.css、listener.css，仅写数字指标、状态码和时间。目录只读或宿主不支持钩子时，页面可能没有数据。启用日志后，中间件对结构化失败事件输出分类提示，保留上游响应。
 
@@ -85,7 +85,7 @@
 2. **保护 Responses `compaction` 引用（Issue #6）**：任何 `/compact` 请求或 `input` 含 `type: "compaction"` 项的 Pirten 请求都会 100% 原样透传，避免破坏服务端 vault 引用。
 3. **敏感凭据与误复制历史引用脱敏（`pirtenRedactionEnabled`，默认开启）**：在发往 Pirten 的请求副本中清理常见 API Key、Token、数据库密码、PEM 私钥、代码/日志中残留的认证头（如 `Authorization`、`X-API-Key`，含空值与占位凭据）以及误复制进纯文本的 `pirten_ref:` 引用；同时保留 Magpie 原生占位符（`{{...}}`）与 JSON 64 位长整型精度，不触碰 `reasoning.encrypted_content`、二进制字段、实际 HTTP 认证头或本地文件。开启日志时仅记录脱敏类别和次数，不输出明文。规则不能替代凭据隔离，若仍报错请清理敏感内容或新开会话。
 4. **Responses 最大输出 65,535 tokens（`pirtenOutputLimitEnabled`，默认开启）**：仅对 `pirten` 的普通 Responses 请求设置 `max_output_tokens = 65535`；关闭后若无脱敏内容则请求体零改动。含 `compaction` 标记的请求、`/compact` 及非 Responses 协议均原样透传。
-5. **只读交接预警与一键安装官方客户端交接规则**：受 Magpie 网关中间件无本地文件写入权限及 Pirten 禁止改写请求体的双重要求，中间件本身**不会自动写入 `HANDOFF.md` 或改写历史**；开启日志时监测当前会话轮次和请求体的预估 token 数，按约 4 个 ASCII 字符或 1 个非 ASCII 字符折算 1 个 token，实际用量以上游 usage 为准。达到插件建议的交接点（105 轮 / 190K tokens）以及临近上限预警点（111 轮 / 212K tokens，即上限 85%）时在 `magpie log` 输出提示（95 轮 / 170K 先提示整理）。配合 `./ctl.sh pirten-handoff --fix-config` 可一键将 Pirten 使用规则与插件的 111 轮（上限 85%）`HANDOFF.md` 交接规则（[`https://free.pirten.com/handoff`](https://free.pirten.com/handoff)）安全写入 `~/.codex/AGENTS.md` 与 `~/.codex/skills/session-handoff/SKILL.md`，并在 `~/.codex/config.toml` 顶层补齐 `approvals_reviewer = "user"`，由编程客户端助手按规则在本地落盘 `HANDOFF.md`（规则限定 Pirten，顶层审批设置全局生效）。
+5. **只读交接预警与一键安装官方客户端交接规则**：受 Magpie 网关中间件无本地文件写入权限及 Pirten 禁止改写请求体的双重要求，中间件本身**不会自动写入 `HANDOFF.md` 或改写历史**；开启日志时监测当前会话轮次和请求体的预估 token 数，按约 4 个 ASCII 字符或 1 个非 ASCII 字符折算 1 个 token，实际用量以上游 usage 为准。达到插件建议的交接点（105 轮 / 304K tokens）以及临近上限预警点（111 轮 / 340K tokens，即上限 85%）时在 `magpie log` 输出提示（95 轮 / 272K 先提示整理）。配合 `./ctl.sh pirten-handoff --fix-config` 可一键将 Pirten 使用规则与插件的 111 轮（上限 85%）`HANDOFF.md` 交接规则（[`https://free.pirten.com/handoff`](https://free.pirten.com/handoff)）安全写入 `~/.codex/AGENTS.md` 与 `~/.codex/skills/session-handoff/SKILL.md`，并在 `~/.codex/config.toml` 顶层补齐 `approvals_reviewer = "user"`，由编程客户端助手按规则在本地落盘 `HANDOFF.md`（规则限定 Pirten，顶层审批设置全局生效）。
 
 ```bash
 # 安装规则并设置 Codex 全局审批人，影响此配置下所有供应商。只安装规则可省略 --fix-config
@@ -96,7 +96,7 @@
 ```
 
 > **Pirten 合格率与官方交接建议**：
-> 1. Pirten 要求保留会话标识和历史。可在客户端配置 [`https://free.pirten.com/handoff`](https://free.pirten.com/handoff) 规则。历史助手轮数 75~130 轮为加分区、无需凑轮数；插件建议在 **105 轮左右**或 **190K tokens** 时由客户端助手写入 `HANDOFF.md`，**111 轮（上限 85%）/ 212K tokens** 前完成交接并开新会话继续（插件中间件仅做 `magpie log` 只读预警，不写本地文件；新会话首句发送：`请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。`）。
+> 1. Pirten 要求保留会话标识和历史。可在客户端配置 [`https://free.pirten.com/handoff`](https://free.pirten.com/handoff) 规则。历史助手轮数 75~130 轮为加分区、无需凑轮数；插件建议在 **105 轮左右**或 **304K tokens** 时由客户端助手写入 `HANDOFF.md`，**111 轮（上限 85%）/ 340K tokens** 前完成交接并开新会话继续（插件中间件仅做 `magpie log` 只读预警，不写本地文件；新会话首句发送：`请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。`）。
 > 2. 每个独立会话在同一窗口完成端到端开发与验证，满足 **至少 15 轮助手/工具回复**、**≥2 轮真实用户互动**并等待回复完整结束。并行使用子代理时各自负责独立模块，不要重复派发同一任务或相同提示词。
 > 3. 遇到额度提示或 `429` 时先查看 `/usage`；自动续接单次失败即停止（429 自动重试最多 1 次），不要循环重试创建短会话，持续 `429` 时保存报错截图供 Pirten 排查。
 > 4. Pirten 仅支持 OpenAI Responses 协议（`/v1/responses`）与纯文本，不支持图片输入；图片任务请改用支持图片的供应商。关闭客户端自动压缩且不要对 Pirten 使用 `/compact`。
