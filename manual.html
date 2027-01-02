@@ -358,9 +358,9 @@
         <h3 id="listener">启用 Codex 自动续跑</h3>
         <div class="callout callout-ok">
           <p>监听默认关闭。打开百轮守护总开关，启用 Pirten 保护，选中 <code>pirten</code> 并勾选「启用 Pirten 交接监听」。健康面板显示「等待受信任项目的 Pirten 会话」时，监听器已启动。它会自动识别最近一小时内在 Codex 已信任的 Git 项目根目录中使用原生 <code>pirten</code> 或 Magpie <code>pirten/模型名</code> 的会话。显式别名只用于网关保护。</p>
-          <p>需要 Windows、macOS 或 Linux、支持 TOML 的 Python 3.9+ 和 Codex CLI。安装 Bash 后，监听器会更新项目 AGENTS.md 内的托管交接规则。全局和项目均缺少规则时，监听器会追加项目规则。新会话加载规则后，助手需在上限前写入 HANDOFF.md 并发出交接提示。默认启动独立 CLI 会话。macOS 可改用桌面新对话，默认预填草稿。再勾选「全自动」会由 CLI 执行并打开同一会话，无需手动发送。</p>
-          <p>助手完成交接或服务端明确报告会话到限时，监听器核对项目、会话和工具结果。仍有工具运行时，面板显示等待状态。到限后 26 小时内收到匹配的结果，监听器会重新核对续接条件。原会话保留到限提示，后续进度在新会话显示。</p>
-          <p>插件会记录交接指纹和续接线程 ID。macOS 全自动模式在 CLI 成功退出后再次打开同一线程。监听器重启后会核对该线程的完成或到限事件。若启动和最近进展均已超过 15 分钟，且执行结果无法确认，健康面板会提示核对。</p>
+          <p>需要 Codex CLI 和支持 TOML 的 Python 3.9+。Windows 无需 WSL 或 Bash。监听器更新项目 AGENTS.md 托管规则，新开对话后生效。桌面使用本机 Magpie 网关并选择明确的 <code>pirten/模型名</code>。</p>
+          <p>macOS 和 Windows 勾选桌面新对话及全自动后，插件用 Codex App Server 的 <code>thread/start</code> 和 <code>turn/start</code> 创建独立对话并请求打开。只勾选桌面会预填草稿。未启用桌面时默认在后台开独立对话。</p>
+          <p>原生子代理可能共用单场上限。用户明确要求分开工作时，每条独立对话只负责一个不重叠的任务，用 <code>HANDOFF.&lt;对话 UUID&gt;.md</code> 保存进度。单任务也可用 <code>HANDOFF.md</code>。插件核对服务端到限或明确的交接确认、项目、会话和工具结果。账户额度、并发与计量由 Pirten 决定。</p>
         </div>
       </section>
 
@@ -515,12 +515,17 @@
             <tr>
               <td><code>pirtenDesktop</code></td>
               <td><code>false</code></td>
-              <td>macOS 上交接时打开 Codex 桌面新对话，默认只预填草稿。关闭时由后台 CLI 续跑。</td>
+              <td>macOS 或 Windows 交接时打开 Codex 桌面新对话，默认只预填草稿。关闭时由后台续接。</td>
             </tr>
             <tr>
               <td><code>pirtenDesktopAuto</code></td>
               <td><code>false</code></td>
-              <td>启用桌面模式时，由 CLI 执行并打开同一会话，无需点击发送。</td>
+              <td>启用桌面模式时，通过 App Server 创建并打开独立对话，无需点击发送。</td>
+            </tr>
+            <tr>
+              <td><code>pirtenStopOnFailure</code></td>
+              <td><code>true</code></td>
+              <td>后台使用独立对话，失败即停。桌面全自动始终按此方式处理。</td>
             </tr>
             <tr>
               <td><code>pirtenRedactionEnabled</code></td>
@@ -622,7 +627,7 @@
         <p>携带 <code>type: "compaction"</code> 的 Pirten Responses 请求及 <code>/compact</code> 会始终原样透传，避免破坏服务端 vault 引用（Issue #6）。</p>
 
         <h3>Q7：Pirten 返回 HTTP 429 时如何处理？</h3>
-        <p>按管理员最新回复，免费站无需绑卡且不按固定金额扣额度；额度提示或 <code>429</code> 通常是短期并发/限流或当日额度限制。自 <code>v1.5.3</code> 起，自动续跑遇到 HTTP 429 时会按递增退避（15 秒至 15 分钟，最长 26 小时窗口）并优先用 <code>codex exec resume</code> 复用原续接会话重试，桌面全自动模式会延后至实际进展后再打开窗口，避免被桌面端提前加锁；若原续接会话已被桌面端占用且确认无人工改动，会自动切换到新的无锁会话继续重试。检测到已有新会话、人工接手或认证/非瞬态错误时立即停止。若持续每次立即 429，请查看 <code>/usage</code> 并贴报错截图供 Pirten 排查。</p>
+        <p>独立对话遇到 429 后停止自动重试。请在 Pirten 用量页核对账号并发和额度，在 Codex 历史里确认进度。只有关闭桌面并取消后台独立对话时才启用旧版 CLI 的 429 退避重试。</p>
         <h3>Q8：Pirten 提示 max_output_tokens 怎么办？</h3>
         <p>在「Pirten 合规保护」中检查 Responses 最大输出开关。默认开启，普通 Responses 请求会覆盖客户端上限为 65,535 tokens，关闭则保留客户端原值。含 compaction 标记的请求与 <code>/compact</code> 仍原样透传。实际输出受上游限制，长任务可分段继续。</p>
 

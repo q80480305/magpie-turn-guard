@@ -24,3 +24,7 @@ jobs:
         env:
           PYTHONUTF8: '1'
       - run: node --test
+      - run: npm install --global --ignore-scripts @openai/codex@0.180.0
+      - run: python -B tests/codex_threads.py
+        env:
+          PYTHONUTF8: '1'

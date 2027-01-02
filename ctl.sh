@@ -407,7 +407,8 @@ with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     for root, dirs, files in os.walk(plugin_dir):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_NAMES and not d.startswith("."))
         for fname in sorted(files):
-            if fname in ("session.css", "listener.css") or fname.endswith(".tmp"):
+            if fname in ("session.css", "listener.css") or fname.endswith(".tmp") or (
+                    fname.startswith("HANDOFF.") and fname.endswith(".md")):
                 continue
             if fname in SKIP_NAMES or any(fname.endswith(ext) for ext in SKIP_EXTS):
                 continue

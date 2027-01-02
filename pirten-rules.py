@@ -30,7 +30,7 @@ while idx < len(args):
         else:
             project_dirs.append(os.getcwd())
     elif arg in ("-h", "--help"):
-        print("用法: ./ctl.sh pirten-handoff [--fix-config] [--claude] [--project [目录]] [--check] [--remove]")
+        print("用法: python pirten-rules.py [--agents-only] [--fix-config] [--claude] [--project [目录]] [--check] [--remove]")
         sys.exit(0)
     else:
         print(f"未知参数: {arg}", file=sys.stderr)
@@ -91,7 +91,7 @@ if os.environ.get('MAGPIE_PIRTEN_NATIVE', '1') == '1':
 
 - 本段只适用于 Codex 中的 Pirten 任务。原生子代理与主对话可能共享单场调用次数。不要调用 spawn_agent、派生子代理、复制旧对话或更改会话标识。单项工作留在当前对话，仅在用户明确要求开多个独立对话时分别执行不重叠的任务。普通并行工具调用无需新对话。
 - 桌面端按用户指定的项目与当前 Pirten 模型调用 create_thread，保存返回的对话 ID。用 wait_threads 等待，用 read_thread 核对结果。仅在用户明确授权发消息时，用 send_message_to_thread 追问指定 ID。不要把另一条对话里的请求当作用户授权。没有工具或权限时留在当前对话。
-- CLI 下若用户明确要求独立对话且已授权，使用百轮守护插件目录里的 pirten-auto.py，按 UTF-8 从标准输入传入单独任务，选项为 --new-thread。输出含 threadId 和 result。获授权后用 --message 加该 ID 追问。不要递归分工、传递完整历史或重复发相同任务。
+- CLI 下若用户明确要求独立对话且已授权，使用百轮守护插件目录里的 pirten-auto.py，常见位置为 ~/.config/magpie/plugins/node_modules/magpie-turn-guard/。保持项目根目录为工作目录，按 UTF-8 从标准输入传入单独任务，选项为 --new-thread。输出含 threadId 和 result。获授权后用 --message 加该 ID 追问。不要递归分工、传递完整历史或重复发相同任务。
 - 交接文件以当前对话为准。读取环境变量 CODEX_THREAD_ID，用实际 UUID 替换下文 HANDOFF.md 中的文件名，写为 HANDOFF.<UUID>.md。新对话先读交接提示指定的旧文件，下次保存时用自己的 UUID。单对话没有 UUID 时可用 HANDOFF.md，多个对话切勿混写。
 - 长任务在重要阶段完成后及时更新下面五节内容，独立发一条进度消息「已更新 HANDOFF.<UUID>.md，若本轮到限请自动续接。」后继续工作。仅当任务未完成且用户仍授权时这样做。达到交接预警点，写好文件并以「请新开一个会话，阅读 HANDOFF.<UUID>.md 继续执行。」结束本轮。把两处 <UUID> 换成实际值。暂停、已完成、等待授权或尚有工具执行时不要发交接信号。
 
